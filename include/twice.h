@@ -34,7 +34,7 @@
 #include <sys/sys_domain.h>
 #endif
 
-#define VERSION_STRING "0.1.0"
+#define VERSION_STRING "0.1.1"
 
 // HiAE constants
 #define HIAE_KEYBYTES 32   // 256-bit key
