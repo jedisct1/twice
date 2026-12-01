@@ -821,7 +821,8 @@ static inline int hiae_strcmp(const char *a, const char *b)
 #if defined(__AES__) && defined(__VAES__) && defined(__AVX512F__)
 #define HIAE_HAS_HW_AES
 #endif
-#if defined(__AES__) && defined(__VAES__) && defined(__AVX512F__) && defined(__AVX512VL__)
+#if defined(__AES__) && defined(__VAES__) && defined(__AVX512F__) && defined(__AVX512VL__) && \
+    defined(__AVX512BW__)
 #define HIAEX4_HAS_HW_AES
 #endif
 #if defined(__AES__) && defined(__VAES__) && defined(__AVX2__)
@@ -863,6 +864,11 @@ typedef struct {
 #define P_0 0
 #define P_1 1
 #define P_4 13
+/*
+ * The keystream is AESL(S[P_0] ^ S[P_1]) ^ ROTL40(S[P_7]).
+ * ROTL40 rotates the block, read as a little-endian 128-bit integer, left by 40 bits:
+ * output byte i is input byte (i - 5) mod 16.
+ */
 #define P_7 9
 #define I_1 3
 #define I_2 13
@@ -1023,6 +1029,12 @@ static inline SoftAesBlock softaes_block_xor(const SoftAesBlock a, const SoftAes
 static inline SoftAesBlock softaes_block_and(const SoftAesBlock a, const SoftAesBlock b)
 {
     return wasm_v128_and(a, b);
+}
+
+/* Rotates the block, read as a little-endian 128-bit integer, left by 40 bits. */
+static inline SoftAesBlock softaes_block_rotl40(const SoftAesBlock a)
+{
+    return wasm_i8x16_shuffle(a, a, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
 }
 
 /*
@@ -1187,6 +1199,13 @@ static inline SoftAesBlock softaes_block_xor(const SoftAesBlock a, const SoftAes
 static inline SoftAesBlock softaes_block_and(const SoftAesBlock a, const SoftAesBlock b)
 {
     const SoftAesBlock out = { a.w0 & b.w0, a.w1 & b.w1, a.w2 & b.w2, a.w3 & b.w3 };
+    return out;
+}
+
+static inline SoftAesBlock softaes_block_rotl40(const SoftAesBlock a)
+{
+    const SoftAesBlock out = { (a.w3 << 8) | (a.w2 >> 24), (a.w0 << 8) | (a.w3 >> 24),
+                               (a.w1 << 8) | (a.w0 >> 24), (a.w2 << 8) | (a.w1 >> 24) };
     return out;
 }
 
@@ -1530,6 +1549,7 @@ typedef SoftAesBlock hiae_software_DATA128b;
 #define hiae_software_SIMD_XOR(x, y) softaes_block_xor(x, y)
 #define hiae_software_SIMD_AND(x, y) softaes_block_and(x, y)
 #define hiae_software_SIMD_ZERO_128() softaes_block_zero()
+#define hiae_software_ROTL40(x) softaes_block_rotl40(x)
 #define hiae_software_AESL(x) softaes_block_aesl(x)
 #define hiae_software_XAESL(x, y) softaes_block_xaesl(x, y)
 
@@ -1576,7 +1596,8 @@ hiae_software_keystream_block(hiae_software_DATA128b *state, hiae_software_DATA1
 {
     hiae_software_DATA128b tmp =
         hiae_software_XAESL(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
-    M = hiae_software_SIMD_XOR(hiae_software_SIMD_XOR(tmp, M), state[(P_7 + offset) % STATE]);
+    M = hiae_software_SIMD_XOR(hiae_software_SIMD_XOR(tmp, M),
+                               hiae_software_ROTL40(state[(P_7 + offset) % STATE]));
     return M;
 }
 
@@ -1588,8 +1609,9 @@ static inline hiae_software_DATA128b hiae_software_enc_offset(hiae_software_DATA
     C = hiae_software_SIMD_XOR(C, M);
     state[(0 + offset) % STATE] =
         hiae_software_SIMD_XOR(C, hiae_software_AESL_NC(state[(P_4 + offset) % STATE]));
-    C = hiae_software_SIMD_XOR(hiae_software_SIMD_XOR(C, state[(P_7 + offset) % STATE]),
-                               hiae_software_AESL_C63());
+    C = hiae_software_SIMD_XOR(
+        hiae_software_SIMD_XOR(C, hiae_software_ROTL40(state[(P_7 + offset) % STATE])),
+        hiae_software_AESL_C63());
     state[(I_1 + offset) % STATE] = hiae_software_SIMD_XOR(state[(I_1 + offset) % STATE], M);
     state[(I_2 + offset) % STATE] = hiae_software_SIMD_XOR(state[(I_2 + offset) % STATE], M);
     return C;
@@ -1601,7 +1623,8 @@ static inline hiae_software_DATA128b hiae_software_dec_offset(hiae_software_DATA
     hiae_software_DATA128b t =
         hiae_software_XAESL_NC(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
     hiae_software_DATA128b M = hiae_software_SIMD_XOR(
-        hiae_software_SIMD_XOR(state[(P_7 + offset) % STATE], C), hiae_software_AESL_C63());
+        hiae_software_SIMD_XOR(hiae_software_ROTL40(state[(P_7 + offset) % STATE]), C),
+        hiae_software_AESL_C63());
     state[(0 + offset) % STATE] =
         hiae_software_SIMD_XOR(M, hiae_software_AESL_NC(state[(P_4 + offset) % STATE]));
     M                             = hiae_software_SIMD_XOR(M, t);
@@ -1707,6 +1730,9 @@ hiae_software_ad_update(hiae_software_DATA128b *state, const uint8_t *ad, size_t
     (LUT0[(xb)[i0]] ^ LUT1[(xb)[i1]] ^ LUT2[(xb)[i2]] ^ LUT3[(xb)[i3]])
 #define TT_BARRIER() __asm__ __volatile__("" ::: "memory")
 
+/* Word i of hiae_software_ROTL40(S), for a block stored as four little-endian words. */
+#define TT_ROTL40_W(S, i) (((S)[((i) + 3) & 3] << 8) | ((S)[((i) + 2) & 3] >> 24))
+
 #define TT_ENC_STEP(o)                                                  \
     do {                                                                \
         uint32_t       *S0   = w + (o) * 4;                             \
@@ -1733,22 +1759,22 @@ hiae_software_ad_update(hiae_software_DATA128b *state, const uint8_t *ad, size_t
         x3 = LOAD32_LE(mi + (o) * 16 + 12);                             \
         __asm__("" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3));           \
         a = x0 ^ TT_COL(pb, 0, 5, 10, 15);                              \
-        STORE32_LE(ci + (o) * 16, a ^ S9[0]);                           \
+        STORE32_LE(ci + (o) * 16, a ^ TT_ROTL40_W(S9, 0));              \
         TT_BARRIER();                                                   \
         S0[0] = a ^ TT_COL(s13b, 0, 5, 10, 15);                         \
         TT_BARRIER();                                                   \
         a = x1 ^ TT_COL(pb, 4, 9, 14, 3);                               \
-        STORE32_LE(ci + (o) * 16 + 4, a ^ S9[1]);                       \
+        STORE32_LE(ci + (o) * 16 + 4, a ^ TT_ROTL40_W(S9, 1));          \
         TT_BARRIER();                                                   \
         S0[1] = a ^ TT_COL(s13b, 4, 9, 14, 3);                          \
         TT_BARRIER();                                                   \
         a = x2 ^ TT_COL(pb, 8, 13, 2, 7);                               \
-        STORE32_LE(ci + (o) * 16 + 8, a ^ S9[2]);                       \
+        STORE32_LE(ci + (o) * 16 + 8, a ^ TT_ROTL40_W(S9, 2));          \
         TT_BARRIER();                                                   \
         S0[2] = a ^ TT_COL(s13b, 8, 13, 2, 7);                          \
         TT_BARRIER();                                                   \
         a = x3 ^ TT_COL(pb, 12, 1, 6, 11);                              \
-        STORE32_LE(ci + (o) * 16 + 12, a ^ S9[3]);                      \
+        STORE32_LE(ci + (o) * 16 + 12, a ^ TT_ROTL40_W(S9, 3));         \
         TT_BARRIER();                                                   \
         S0[3] = a ^ TT_COL(s13b, 12, 1, 6, 11);                         \
         TT_BARRIER();                                                   \
@@ -1826,10 +1852,10 @@ static void
         pn[2] = cc2 ^ n2;                                               \
         pn[3] = cc3 ^ n3;                                               \
         __asm__("" : "+r"(pb));                                         \
-        t0 = LOAD32_LE(ci + (o) * 16) ^ S9[0];                          \
-        t1 = LOAD32_LE(ci + (o) * 16 + 4) ^ S9[1];                      \
-        t2 = LOAD32_LE(ci + (o) * 16 + 8) ^ S9[2];                      \
-        t3 = LOAD32_LE(ci + (o) * 16 + 12) ^ S9[3];                     \
+        t0 = LOAD32_LE(ci + (o) * 16) ^ TT_ROTL40_W(S9, 0);             \
+        t1 = LOAD32_LE(ci + (o) * 16 + 4) ^ TT_ROTL40_W(S9, 1);         \
+        t2 = LOAD32_LE(ci + (o) * 16 + 8) ^ TT_ROTL40_W(S9, 2);         \
+        t3 = LOAD32_LE(ci + (o) * 16 + 12) ^ TT_ROTL40_W(S9, 3);        \
         m0 = t0 ^ TT_COL(pb, 0, 5, 10, 15);                             \
         TT_BARRIER();                                                   \
         m1 = t1 ^ TT_COL(pb, 4, 9, 14, 3);                              \
@@ -2272,6 +2298,7 @@ const HiAE_impl_t hiae_software_impl = { .name                 = "Software",
 #ifdef __clang__
 #pragma clang attribute push(__attribute__((target("aes,avx"))), apply_to = function)
 #elif defined(__GNUC__)
+#pragma GCC push_options
 #pragma GCC target("aes,avx")
 #endif
 
@@ -2291,6 +2318,7 @@ typedef __m128i hiae_aesni_DATA128b;
 #define hiae_aesni_SIMD_AND(x, y) _mm_and_si128(x, y)
 #define hiae_aesni_SIMD_ZERO_128() _mm_setzero_si128()
 #define hiae_aesni_AESENC(x, y) _mm_aesenc_si128(x, y)
+#define hiae_aesni_ROTL40(x) _mm_alignr_epi8((x), (x), 11)
 
 static inline void hiae_aesni_update_state_offset(hiae_aesni_DATA128b *state,
                                                   hiae_aesni_DATA128b *tmp, hiae_aesni_DATA128b M,
@@ -2309,7 +2337,7 @@ static inline hiae_aesni_DATA128b hiae_aesni_keystream_block(hiae_aesni_DATA128b
 {
     tmp[offset] = hiae_aesni_SIMD_XOR(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
     M           = hiae_aesni_AESENC(tmp[offset], M);
-    M           = hiae_aesni_SIMD_XOR(M, state[(P_7 + offset) % STATE]);
+    M           = hiae_aesni_SIMD_XOR(M, hiae_aesni_ROTL40(state[(P_7 + offset) % STATE]));
     return M;
 }
 
@@ -2318,9 +2346,9 @@ static inline hiae_aesni_DATA128b hiae_aesni_enc_offset(hiae_aesni_DATA128b *sta
 {
     hiae_aesni_DATA128b C =
         hiae_aesni_SIMD_XOR(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
-    C                             = hiae_aesni_AESENC(C, M);
-    state[(0 + offset) % STATE]   = hiae_aesni_AESENC(state[(P_4 + offset) % STATE], C);
-    C                             = hiae_aesni_SIMD_XOR(C, state[(P_7 + offset) % STATE]);
+    C                           = hiae_aesni_AESENC(C, M);
+    state[(0 + offset) % STATE] = hiae_aesni_AESENC(state[(P_4 + offset) % STATE], C);
+    C = hiae_aesni_SIMD_XOR(C, hiae_aesni_ROTL40(state[(P_7 + offset) % STATE]));
     state[(I_1 + offset) % STATE] = hiae_aesni_SIMD_XOR(state[(I_1 + offset) % STATE], M);
     state[(I_2 + offset) % STATE] = hiae_aesni_SIMD_XOR(state[(I_2 + offset) % STATE], M);
     return C;
@@ -2331,7 +2359,8 @@ static inline hiae_aesni_DATA128b hiae_aesni_dec_offset(hiae_aesni_DATA128b *sta
                                                         hiae_aesni_DATA128b C, int offset)
 {
     tmp[offset] = hiae_aesni_SIMD_XOR(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
-    hiae_aesni_DATA128b M         = hiae_aesni_SIMD_XOR(state[(P_7 + offset) % STATE], C);
+    hiae_aesni_DATA128b M =
+        hiae_aesni_SIMD_XOR(hiae_aesni_ROTL40(state[(P_7 + offset) % STATE]), C);
     state[(0 + offset) % STATE]   = hiae_aesni_AESENC(state[(P_4 + offset) % STATE], M);
     M                             = hiae_aesni_AESENC(tmp[offset], M);
     state[(I_1 + offset) % STATE] = hiae_aesni_SIMD_XOR(state[(I_1 + offset) % STATE], M);
@@ -2872,6 +2901,8 @@ const HiAE_impl_t hiae_aesni_impl = { .name                 = "AES-NI",
 
 #ifdef __clang__
 #pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
 #endif
 
 #else
@@ -2903,13 +2934,15 @@ const HiAE_impl_t hiae_aesni_impl = { .name                 = NULL,
 
 #ifdef __clang__
 #if __clang_major__ >= 18 && __clang_major__ < 22
-#pragma clang attribute push(__attribute__((target("aes,vaes,avx512f,evex512"))), \
-                             apply_to = function)
+#pragma clang attribute push( \
+    __attribute__((target("aes,vaes,avx512f,avx512vl,avx512bw,evex512"))), apply_to = function)
 #else
-#pragma clang attribute push(__attribute__((target("aes,vaes,avx512f"))), apply_to = function)
+#pragma clang attribute push(__attribute__((target("aes,vaes,avx512f,avx512vl,avx512bw"))), \
+                             apply_to = function)
 #endif
 #elif defined(__GNUC__)
-#pragma GCC target("aes,vaes,avx512f")
+#pragma GCC push_options
+#pragma GCC target("aes,vaes,avx512f,avx512vl,avx512bw")
 #endif
 
 #include <immintrin.h>
@@ -2925,6 +2958,7 @@ typedef __m128i hiae_vaes_avx512_DATA128b;
 #define hiae_vaes_avx512_SIMD_AND(x, y) _mm_and_si128(x, y)
 #define hiae_vaes_avx512_SIMD_ZERO_128() _mm_setzero_si128()
 #define hiae_vaes_avx512_AESENC(x, y) _mm_aesenc_si128(x, y)
+#define hiae_vaes_avx512_ROTL40(x) _mm_alignr_epi8((x), (x), 11)
 
 /* x86-specific state update functions */
 static inline void hiae_vaes_avx512_update_state_offset(hiae_vaes_avx512_DATA128b *state,
@@ -2947,7 +2981,7 @@ hiae_vaes_avx512_keystream_block(hiae_vaes_avx512_DATA128b *state, hiae_vaes_avx
     tmp[offset] =
         hiae_vaes_avx512_SIMD_XOR(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
     M = hiae_vaes_avx512_AESENC(tmp[offset], M);
-    M = hiae_vaes_avx512_SIMD_XOR(M, state[(P_7 + offset) % STATE]);
+    M = hiae_vaes_avx512_SIMD_XOR(M, hiae_vaes_avx512_ROTL40(state[(P_7 + offset) % STATE]));
     return M;
 }
 
@@ -2957,9 +2991,9 @@ hiae_vaes_avx512_enc_offset(hiae_vaes_avx512_DATA128b *state, hiae_vaes_avx512_D
 {
     hiae_vaes_avx512_DATA128b C =
         hiae_vaes_avx512_SIMD_XOR(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
-    C                             = hiae_vaes_avx512_AESENC(C, M);
-    state[(0 + offset) % STATE]   = hiae_vaes_avx512_AESENC(state[(P_4 + offset) % STATE], C);
-    C                             = hiae_vaes_avx512_SIMD_XOR(C, state[(P_7 + offset) % STATE]);
+    C                           = hiae_vaes_avx512_AESENC(C, M);
+    state[(0 + offset) % STATE] = hiae_vaes_avx512_AESENC(state[(P_4 + offset) % STATE], C);
+    C = hiae_vaes_avx512_SIMD_XOR(C, hiae_vaes_avx512_ROTL40(state[(P_7 + offset) % STATE]));
     state[(I_1 + offset) % STATE] = hiae_vaes_avx512_SIMD_XOR(state[(I_1 + offset) % STATE], M);
     state[(I_2 + offset) % STATE] = hiae_vaes_avx512_SIMD_XOR(state[(I_2 + offset) % STATE], M);
     return C;
@@ -2971,7 +3005,8 @@ hiae_vaes_avx512_dec_offset(hiae_vaes_avx512_DATA128b *state, hiae_vaes_avx512_D
 {
     tmp[offset] =
         hiae_vaes_avx512_SIMD_XOR(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
-    hiae_vaes_avx512_DATA128b M   = hiae_vaes_avx512_SIMD_XOR(state[(P_7 + offset) % STATE], C);
+    hiae_vaes_avx512_DATA128b M =
+        hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(state[(P_7 + offset) % STATE]), C);
     state[(0 + offset) % STATE]   = hiae_vaes_avx512_AESENC(state[(P_4 + offset) % STATE], M);
     M                             = hiae_vaes_avx512_AESENC(tmp[offset], M);
     state[(I_1 + offset) % STATE] = hiae_vaes_avx512_SIMD_XOR(state[(I_1 + offset) % STATE], M);
@@ -3347,164 +3382,212 @@ static void HiAE_enc_vaes(HiAE_state_t *state_opaque, uint8_t *ci, const uint8_t
         "prefetcht0 576(%1, %%rax);" // Prefetch more data (cache line boundary)
 
         // round 1
-        "vmovdqu64 0(%1, %%rax), %%xmm16;"   // Load M[0] into xmm16
-        "vpxorq %%xmm0, %%xmm1, %%xmm24;"    // C[0] = hiae_vaes_avx512_SIMD_XOR(S[0], S[1])
-        "vaesenc %%xmm16, %%xmm24, %%xmm24;" // C[0] = hiae_vaes_avx512_AESENC(C[0], M[0])
-        "vaesenc %%xmm24, %%xmm13, %%xmm0;"  // S[16] = hiae_vaes_avx512_AESENC(S[13], C[0])
-        "vpxorq %%xmm24, %%xmm9, %%xmm24;"   // C[0] = hiae_vaes_avx512_SIMD_XOR(C[0], S[9])
-        "vpxorq %%xmm3, %%xmm16, %%xmm3;"    // S[3] = hiae_vaes_avx512_SIMD_XOR(S[3], M[0])
-        "vpxorq %%xmm13, %%xmm16, %%xmm13;"  // S[13] = hiae_vaes_avx512_SIMD_XOR(S[13], M[0])
-        "vmovdqu64 %%xmm24, 0(%0, %%rax);"   // Write back C[0] to ci[i:i+16]
+        "vmovdqu64 0(%1, %%rax), %%xmm16;"       // Load M[0] into xmm16
+        "vpxorq %%xmm0, %%xmm1, %%xmm24;"        // C[0] = hiae_vaes_avx512_SIMD_XOR(S[0], S[1])
+        "vaesenc %%xmm16, %%xmm24, %%xmm24;"     // C[0] = hiae_vaes_avx512_AESENC(C[0], M[0])
+        "vaesenc %%xmm24, %%xmm13, %%xmm0;"      // S[16] = hiae_vaes_avx512_AESENC(S[13], C[0])
+        "vpxorq %%xmm3, %%xmm16, %%xmm3;"        // S[3] = hiae_vaes_avx512_SIMD_XOR(S[3], M[0])
+        "vpxorq %%xmm13, %%xmm16, %%xmm13;"      // S[13] = hiae_vaes_avx512_SIMD_XOR(S[13], M[0])
+        "vpalignr $11, %%xmm9, %%xmm9, %%xmm16;" // M[0] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[9])
+        "vpxorq %%xmm24, %%xmm16, %%xmm24;"      // C[0] = hiae_vaes_avx512_SIMD_XOR(C[0],
+                                                 // hiae_vaes_avx512_ROTL40(S[9]))
+        "vmovdqu64 %%xmm24, 0(%0, %%rax);"       // Write back C[0] to ci[i:i+16]
 
         // round 2
-        "vmovdqu64 16(%1, %%rax), %%xmm17;"  // Load M[1] into xmm17
-        "vpxorq %%xmm1, %%xmm2, %%xmm25;"    // C[1] = hiae_vaes_avx512_SIMD_XOR(S[1], S[2])
-        "vaesenc %%xmm17, %%xmm25, %%xmm25;" // C[1] = hiae_vaes_avx512_AESENC(C[1], M[1])
-        "vaesenc %%xmm25, %%xmm14, %%xmm1;"  // S[17] = hiae_vaes_avx512_AESENC(S[14], C[1])
-        "vpxorq %%xmm25, %%xmm10, %%xmm25;"  // C[1] = hiae_vaes_avx512_SIMD_XOR(C[1], S[10])
-        "vpxorq %%xmm4, %%xmm17, %%xmm4;"    // S[4] = hiae_vaes_avx512_SIMD_XOR(S[4], M[1])
-        "vpxorq %%xmm14, %%xmm17, %%xmm14;"  // S[14] = hiae_vaes_avx512_SIMD_XOR(S[14], M[1])
-        "vmovdqu64 %%xmm25, 16(%0, %%rax);"  // Write back C[1] to ci[i+16:i+32]
+        "vmovdqu64 16(%1, %%rax), %%xmm17;"        // Load M[1] into xmm17
+        "vpxorq %%xmm1, %%xmm2, %%xmm25;"          // C[1] = hiae_vaes_avx512_SIMD_XOR(S[1], S[2])
+        "vaesenc %%xmm17, %%xmm25, %%xmm25;"       // C[1] = hiae_vaes_avx512_AESENC(C[1], M[1])
+        "vaesenc %%xmm25, %%xmm14, %%xmm1;"        // S[17] = hiae_vaes_avx512_AESENC(S[14], C[1])
+        "vpxorq %%xmm4, %%xmm17, %%xmm4;"          // S[4] = hiae_vaes_avx512_SIMD_XOR(S[4], M[1])
+        "vpxorq %%xmm14, %%xmm17, %%xmm14;"        // S[14] = hiae_vaes_avx512_SIMD_XOR(S[14], M[1])
+        "vpalignr $11, %%xmm10, %%xmm10, %%xmm17;" // M[1] is dead, reuse it for
+                                                   // hiae_vaes_avx512_ROTL40(S[10])
+        "vpxorq %%xmm25, %%xmm17, %%xmm25;"        // C[1] = hiae_vaes_avx512_SIMD_XOR(C[1],
+                                                   // hiae_vaes_avx512_ROTL40(S[10]))
+        "vmovdqu64 %%xmm25, 16(%0, %%rax);"        // Write back C[1] to ci[i+16:i+32]
 
         // round 3
-        "vmovdqu64 32(%1, %%rax), %%xmm18;"  // Load M[2] into xmm18
-        "vpxorq %%xmm2, %%xmm3, %%xmm26;"    // C[2] = hiae_vaes_avx512_SIMD_XOR(S[2], S[3])
-        "vaesenc %%xmm18, %%xmm26, %%xmm26;" // C[2] = hiae_vaes_avx512_AESENC(C[2], M[2])
-        "vaesenc %%xmm26, %%xmm15, %%xmm2;"  // S[18] = hiae_vaes_avx512_AESENC(S[15], C[2])
-        "vpxorq %%xmm26, %%xmm11, %%xmm26;"  // C[2] = hiae_vaes_avx512_SIMD_XOR(C[2], S[11])
-        "vpxorq %%xmm5, %%xmm18, %%xmm5;"    // S[5] = hiae_vaes_avx512_SIMD_XOR(S[5], M[2])
-        "vpxorq %%xmm15, %%xmm18, %%xmm15;"  // S[15] = hiae_vaes_avx512_SIMD_XOR(S[15], M[2])
-        "vmovdqu64 %%xmm26, 32(%0, %%rax);"  // Write back C[2] to ci[i+32:i+48]
+        "vmovdqu64 32(%1, %%rax), %%xmm18;"        // Load M[2] into xmm18
+        "vpxorq %%xmm2, %%xmm3, %%xmm26;"          // C[2] = hiae_vaes_avx512_SIMD_XOR(S[2], S[3])
+        "vaesenc %%xmm18, %%xmm26, %%xmm26;"       // C[2] = hiae_vaes_avx512_AESENC(C[2], M[2])
+        "vaesenc %%xmm26, %%xmm15, %%xmm2;"        // S[18] = hiae_vaes_avx512_AESENC(S[15], C[2])
+        "vpxorq %%xmm5, %%xmm18, %%xmm5;"          // S[5] = hiae_vaes_avx512_SIMD_XOR(S[5], M[2])
+        "vpxorq %%xmm15, %%xmm18, %%xmm15;"        // S[15] = hiae_vaes_avx512_SIMD_XOR(S[15], M[2])
+        "vpalignr $11, %%xmm11, %%xmm11, %%xmm18;" // M[2] is dead, reuse it for
+                                                   // hiae_vaes_avx512_ROTL40(S[11])
+        "vpxorq %%xmm26, %%xmm18, %%xmm26;"        // C[2] = hiae_vaes_avx512_SIMD_XOR(C[2],
+                                                   // hiae_vaes_avx512_ROTL40(S[11]))
+        "vmovdqu64 %%xmm26, 32(%0, %%rax);"        // Write back C[2] to ci[i+32:i+48]
 
         // round 4
-        "vmovdqu64 48(%1, %%rax), %%xmm19;"  // Load M[3] into xmm19
-        "vpxorq %%xmm3, %%xmm4, %%xmm27;"    // C[3] = hiae_vaes_avx512_SIMD_XOR(S[3], S[4])
-        "vaesenc %%xmm19, %%xmm27, %%xmm27;" // C[3] = hiae_vaes_avx512_AESENC(C[3], M[3])
-        "vaesenc %%xmm27, %%xmm0, %%xmm3;"   // S[19] = hiae_vaes_avx512_AESENC(S[0], C[3])
-        "vpxorq %%xmm27, %%xmm12, %%xmm27;"  // C[3] = hiae_vaes_avx512_SIMD_XOR(C[3], S[12])
-        "vpxorq %%xmm6, %%xmm19, %%xmm6;"    // S[6] = hiae_vaes_avx512_SIMD_XOR(S[6], M[3])
-        "vpxorq %%xmm0, %%xmm19, %%xmm0;"    // S[0] = hiae_vaes_avx512_SIMD_XOR(S[0], M[3])
-        "vmovdqu64 %%xmm27, 48(%0, %%rax);"  // Write back C[3] to ci[i+48:i+64]
+        "vmovdqu64 48(%1, %%rax), %%xmm19;"        // Load M[3] into xmm19
+        "vpxorq %%xmm3, %%xmm4, %%xmm27;"          // C[3] = hiae_vaes_avx512_SIMD_XOR(S[3], S[4])
+        "vaesenc %%xmm19, %%xmm27, %%xmm27;"       // C[3] = hiae_vaes_avx512_AESENC(C[3], M[3])
+        "vaesenc %%xmm27, %%xmm0, %%xmm3;"         // S[19] = hiae_vaes_avx512_AESENC(S[0], C[3])
+        "vpxorq %%xmm6, %%xmm19, %%xmm6;"          // S[6] = hiae_vaes_avx512_SIMD_XOR(S[6], M[3])
+        "vpxorq %%xmm0, %%xmm19, %%xmm0;"          // S[0] = hiae_vaes_avx512_SIMD_XOR(S[0], M[3])
+        "vpalignr $11, %%xmm12, %%xmm12, %%xmm19;" // M[3] is dead, reuse it for
+                                                   // hiae_vaes_avx512_ROTL40(S[12])
+        "vpxorq %%xmm27, %%xmm19, %%xmm27;"        // C[3] = hiae_vaes_avx512_SIMD_XOR(C[3],
+                                                   // hiae_vaes_avx512_ROTL40(S[12]))
+        "vmovdqu64 %%xmm27, 48(%0, %%rax);"        // Write back C[3] to ci[i+48:i+64]
 
         // round 5
-        "vmovdqu64 64(%1, %%rax), %%xmm20;"  // Load M[4] into xmm20
-        "vpxorq %%xmm4, %%xmm5, %%xmm28;"    // C[4] = hiae_vaes_avx512_SIMD_XOR(S[4], S[5])
-        "vaesenc %%xmm20, %%xmm28, %%xmm28;" // C[4] = hiae_vaes_avx512_AESENC(C[4], M[4])
-        "vaesenc %%xmm28, %%xmm1, %%xmm4;"   // S[20] = hiae_vaes_avx512_AESENC(S[1], C[4])
-        "vpxorq %%xmm28, %%xmm13, %%xmm28;"  // C[4] = hiae_vaes_avx512_SIMD_XOR(C[4], S[13])
-        "vpxorq %%xmm7, %%xmm20, %%xmm7;"    // S[7] = hiae_vaes_avx512_SIMD_XOR(S[7], M[4])
-        "vpxorq %%xmm1, %%xmm20, %%xmm1;"    // S[1] = hiae_vaes_avx512_SIMD_XOR(S[1], M[4])
-        "vmovdqu64 %%xmm28, 64(%0, %%rax);"  // Write back C[4] to ci[i+64:i+80]
+        "vmovdqu64 64(%1, %%rax), %%xmm20;"        // Load M[4] into xmm20
+        "vpxorq %%xmm4, %%xmm5, %%xmm28;"          // C[4] = hiae_vaes_avx512_SIMD_XOR(S[4], S[5])
+        "vaesenc %%xmm20, %%xmm28, %%xmm28;"       // C[4] = hiae_vaes_avx512_AESENC(C[4], M[4])
+        "vaesenc %%xmm28, %%xmm1, %%xmm4;"         // S[20] = hiae_vaes_avx512_AESENC(S[1], C[4])
+        "vpxorq %%xmm7, %%xmm20, %%xmm7;"          // S[7] = hiae_vaes_avx512_SIMD_XOR(S[7], M[4])
+        "vpxorq %%xmm1, %%xmm20, %%xmm1;"          // S[1] = hiae_vaes_avx512_SIMD_XOR(S[1], M[4])
+        "vpalignr $11, %%xmm13, %%xmm13, %%xmm20;" // M[4] is dead, reuse it for
+                                                   // hiae_vaes_avx512_ROTL40(S[13])
+        "vpxorq %%xmm28, %%xmm20, %%xmm28;"        // C[4] = hiae_vaes_avx512_SIMD_XOR(C[4],
+                                                   // hiae_vaes_avx512_ROTL40(S[13]))
+        "vmovdqu64 %%xmm28, 64(%0, %%rax);"        // Write back C[4] to ci[i+64:i+80]
 
         // round 6
-        "vmovdqu64 80(%1, %%rax), %%xmm21;"  // Load M[5] into xmm21
-        "vpxorq %%xmm5, %%xmm6, %%xmm29;"    // C[5] = hiae_vaes_avx512_SIMD_XOR(S[5], S[6])
-        "vaesenc %%xmm21, %%xmm29, %%xmm29;" // C[5] = hiae_vaes_avx512_AESENC(C[5], M[5])
-        "vaesenc %%xmm29, %%xmm2, %%xmm5;"   // S[21] = hiae_vaes_avx512_AESENC(S[2], C[5])
-        "vpxorq %%xmm29, %%xmm14, %%xmm29;"  // C[5] = hiae_vaes_avx512_SIMD_XOR(C[5], S[14])
-        "vpxorq %%xmm8, %%xmm21, %%xmm8;"    // S[8] = hiae_vaes_avx512_SIMD_XOR(S[8], M[5])
-        "vpxorq %%xmm2, %%xmm21, %%xmm2;"    // S[2] = hiae_vaes_avx512_SIMD_XOR(S[2], M[5])
-        "vmovdqu64 %%xmm29, 80(%0, %%rax);"  // Write back C[5] to ci[i+80:i+96]
+        "vmovdqu64 80(%1, %%rax), %%xmm21;"        // Load M[5] into xmm21
+        "vpxorq %%xmm5, %%xmm6, %%xmm29;"          // C[5] = hiae_vaes_avx512_SIMD_XOR(S[5], S[6])
+        "vaesenc %%xmm21, %%xmm29, %%xmm29;"       // C[5] = hiae_vaes_avx512_AESENC(C[5], M[5])
+        "vaesenc %%xmm29, %%xmm2, %%xmm5;"         // S[21] = hiae_vaes_avx512_AESENC(S[2], C[5])
+        "vpxorq %%xmm8, %%xmm21, %%xmm8;"          // S[8] = hiae_vaes_avx512_SIMD_XOR(S[8], M[5])
+        "vpxorq %%xmm2, %%xmm21, %%xmm2;"          // S[2] = hiae_vaes_avx512_SIMD_XOR(S[2], M[5])
+        "vpalignr $11, %%xmm14, %%xmm14, %%xmm21;" // M[5] is dead, reuse it for
+                                                   // hiae_vaes_avx512_ROTL40(S[14])
+        "vpxorq %%xmm29, %%xmm21, %%xmm29;"        // C[5] = hiae_vaes_avx512_SIMD_XOR(C[5],
+                                                   // hiae_vaes_avx512_ROTL40(S[14]))
+        "vmovdqu64 %%xmm29, 80(%0, %%rax);"        // Write back C[5] to ci[i+80:i+96]
 
         // round 7
-        "vmovdqu64 96(%1, %%rax), %%xmm22;"  // Load M[6] into xmm22
-        "vpxorq %%xmm6, %%xmm7, %%xmm30;"    // C[6] = hiae_vaes_avx512_SIMD_XOR(S[6], S[7])
-        "vaesenc %%xmm22, %%xmm30, %%xmm30;" // C[6] = hiae_vaes_avx512_AESENC(C[6], M[6])
-        "vaesenc %%xmm30, %%xmm3, %%xmm6;"   // S[22] = hiae_vaes_avx512_AESENC(S[3], C[6])
-        "vpxorq %%xmm30, %%xmm15, %%xmm30;"  // C[6] = hiae_vaes_avx512_SIMD_XOR(C[6], S[15])
-        "vpxorq %%xmm9, %%xmm22, %%xmm9;"    // S[9] = hiae_vaes_avx512_SIMD_XOR(S[9], M[6])
-        "vpxorq %%xmm3, %%xmm22, %%xmm3;"    // S[3] = hiae_vaes_avx512_SIMD_XOR(S[3], M[6])
-        "vmovdqu64 %%xmm30, 96(%0, %%rax);"  // Write back C[6] to ci[i+96:i+112]
+        "vmovdqu64 96(%1, %%rax), %%xmm22;"        // Load M[6] into xmm22
+        "vpxorq %%xmm6, %%xmm7, %%xmm30;"          // C[6] = hiae_vaes_avx512_SIMD_XOR(S[6], S[7])
+        "vaesenc %%xmm22, %%xmm30, %%xmm30;"       // C[6] = hiae_vaes_avx512_AESENC(C[6], M[6])
+        "vaesenc %%xmm30, %%xmm3, %%xmm6;"         // S[22] = hiae_vaes_avx512_AESENC(S[3], C[6])
+        "vpxorq %%xmm9, %%xmm22, %%xmm9;"          // S[9] = hiae_vaes_avx512_SIMD_XOR(S[9], M[6])
+        "vpxorq %%xmm3, %%xmm22, %%xmm3;"          // S[3] = hiae_vaes_avx512_SIMD_XOR(S[3], M[6])
+        "vpalignr $11, %%xmm15, %%xmm15, %%xmm22;" // M[6] is dead, reuse it for
+                                                   // hiae_vaes_avx512_ROTL40(S[15])
+        "vpxorq %%xmm30, %%xmm22, %%xmm30;"        // C[6] = hiae_vaes_avx512_SIMD_XOR(C[6],
+                                                   // hiae_vaes_avx512_ROTL40(S[15]))
+        "vmovdqu64 %%xmm30, 96(%0, %%rax);"        // Write back C[6] to ci[i+96:i+112]
 
         // round 8
-        "vmovdqu64 112(%1, %%rax), %%xmm23;" // Load M[7] into xmm23
-        "vpxorq %%xmm7, %%xmm8, %%xmm31;"    // C[7] = hiae_vaes_avx512_SIMD_XOR(S[7], S[8])
-        "vaesenc %%xmm23, %%xmm31, %%xmm31;" // C[7] = hiae_vaes_avx512_AESENC(C[7], M[7])
-        "vaesenc %%xmm31, %%xmm4, %%xmm7;"   // S[23] = hiae_vaes_avx512_AESENC(S[4], C[7])
-        "vpxorq %%xmm31, %%xmm0, %%xmm31;"   // C[7] = hiae_vaes_avx512_SIMD_XOR(C[7], S[0])
-        "vpxorq %%xmm10, %%xmm23, %%xmm10;"  // S[10] = hiae_vaes_avx512_SIMD_XOR(S[10], M[7])
-        "vpxorq %%xmm4, %%xmm23, %%xmm4;"    // S[4] = hiae_vaes_avx512_SIMD_XOR(S[4], M[7])
-        "vmovdqu64 %%xmm31, 112(%0, %%rax);" // Write back C[7] to ci[i+112:i+128]
+        "vmovdqu64 112(%1, %%rax), %%xmm23;"     // Load M[7] into xmm23
+        "vpxorq %%xmm7, %%xmm8, %%xmm31;"        // C[7] = hiae_vaes_avx512_SIMD_XOR(S[7], S[8])
+        "vaesenc %%xmm23, %%xmm31, %%xmm31;"     // C[7] = hiae_vaes_avx512_AESENC(C[7], M[7])
+        "vaesenc %%xmm31, %%xmm4, %%xmm7;"       // S[23] = hiae_vaes_avx512_AESENC(S[4], C[7])
+        "vpxorq %%xmm10, %%xmm23, %%xmm10;"      // S[10] = hiae_vaes_avx512_SIMD_XOR(S[10], M[7])
+        "vpxorq %%xmm4, %%xmm23, %%xmm4;"        // S[4] = hiae_vaes_avx512_SIMD_XOR(S[4], M[7])
+        "vpalignr $11, %%xmm0, %%xmm0, %%xmm23;" // M[7] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[0])
+        "vpxorq %%xmm31, %%xmm23, %%xmm31;"      // C[7] = hiae_vaes_avx512_SIMD_XOR(C[7],
+                                                 // hiae_vaes_avx512_ROTL40(S[0]))
+        "vmovdqu64 %%xmm31, 112(%0, %%rax);"     // Write back C[7] to ci[i+112:i+128]
 
         // round 9
-        "vmovdqu64 128(%1, %%rax), %%xmm16;" // Load M[8] into xmm16
-        "vpxorq %%xmm8, %%xmm9, %%xmm24;"    // C[8] = hiae_vaes_avx512_SIMD_XOR(S[8], S[9])
-        "vaesenc %%xmm16, %%xmm24, %%xmm24;" // C[8] = hiae_vaes_avx512_AESENC(M[8], C[8])
-        "vaesenc %%xmm24, %%xmm5, %%xmm8;"   // S[24] = hiae_vaes_avx512_AESENC(C[8], S[5])
-        "vpxorq %%xmm24, %%xmm1, %%xmm24;"   // C[8] = hiae_vaes_avx512_SIMD_XOR(C[8], S[1])
-        "vpxorq %%xmm11, %%xmm16, %%xmm11;"  // S[11] = hiae_vaes_avx512_SIMD_XOR(S[11], M[8])
-        "vpxorq %%xmm5, %%xmm16, %%xmm5;"    // S[5] = hiae_vaes_avx512_SIMD_XOR(S[5], M[8])
-        "vmovdqu64 %%xmm24, 128(%0, %%rax);" // Write back C[8] to ci[i+128:i+144]
+        "vmovdqu64 128(%1, %%rax), %%xmm16;"     // Load M[8] into xmm16
+        "vpxorq %%xmm8, %%xmm9, %%xmm24;"        // C[8] = hiae_vaes_avx512_SIMD_XOR(S[8], S[9])
+        "vaesenc %%xmm16, %%xmm24, %%xmm24;"     // C[8] = hiae_vaes_avx512_AESENC(M[8], C[8])
+        "vaesenc %%xmm24, %%xmm5, %%xmm8;"       // S[24] = hiae_vaes_avx512_AESENC(C[8], S[5])
+        "vpxorq %%xmm11, %%xmm16, %%xmm11;"      // S[11] = hiae_vaes_avx512_SIMD_XOR(S[11], M[8])
+        "vpxorq %%xmm5, %%xmm16, %%xmm5;"        // S[5] = hiae_vaes_avx512_SIMD_XOR(S[5], M[8])
+        "vpalignr $11, %%xmm1, %%xmm1, %%xmm16;" // M[8] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[1])
+        "vpxorq %%xmm24, %%xmm16, %%xmm24;"      // C[8] = hiae_vaes_avx512_SIMD_XOR(C[8],
+                                                 // hiae_vaes_avx512_ROTL40(S[1]))
+        "vmovdqu64 %%xmm24, 128(%0, %%rax);"     // Write back C[8] to ci[i+128:i+144]
 
         // round 10
-        "vmovdqu64 144(%1, %%rax), %%xmm17;" // Load M[9] into xmm17
-        "vpxorq %%xmm9, %%xmm10, %%xmm25;"   // C[9] = hiae_vaes_avx512_SIMD_XOR(S[9], S[10])
-        "vaesenc %%xmm17, %%xmm25, %%xmm25;" // C[9] = hiae_vaes_avx512_AESENC(M[9], C[9])
-        "vaesenc %%xmm25, %%xmm6, %%xmm9;"   // S[25] = hiae_vaes_avx512_AESENC(C[9], S[6])
-        "vpxorq %%xmm25, %%xmm2, %%xmm25;"   // C[9] = hiae_vaes_avx512_SIMD_XOR(C[9], S[2])
-        "vpxorq %%xmm12, %%xmm17, %%xmm12;"  // S[12] = hiae_vaes_avx512_SIMD_XOR(S[12], M[9])
-        "vpxorq %%xmm6, %%xmm17, %%xmm6;"    // S[6] = hiae_vaes_avx512_SIMD_XOR(S[6], M[9])
-        "vmovdqu64 %%xmm25, 144(%0, %%rax);" // Write back C[9] to ci[i+144:i+160]
+        "vmovdqu64 144(%1, %%rax), %%xmm17;"     // Load M[9] into xmm17
+        "vpxorq %%xmm9, %%xmm10, %%xmm25;"       // C[9] = hiae_vaes_avx512_SIMD_XOR(S[9], S[10])
+        "vaesenc %%xmm17, %%xmm25, %%xmm25;"     // C[9] = hiae_vaes_avx512_AESENC(M[9], C[9])
+        "vaesenc %%xmm25, %%xmm6, %%xmm9;"       // S[25] = hiae_vaes_avx512_AESENC(C[9], S[6])
+        "vpxorq %%xmm12, %%xmm17, %%xmm12;"      // S[12] = hiae_vaes_avx512_SIMD_XOR(S[12], M[9])
+        "vpxorq %%xmm6, %%xmm17, %%xmm6;"        // S[6] = hiae_vaes_avx512_SIMD_XOR(S[6], M[9])
+        "vpalignr $11, %%xmm2, %%xmm2, %%xmm17;" // M[9] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[2])
+        "vpxorq %%xmm25, %%xmm17, %%xmm25;"      // C[9] = hiae_vaes_avx512_SIMD_XOR(C[9],
+                                                 // hiae_vaes_avx512_ROTL40(S[2]))
+        "vmovdqu64 %%xmm25, 144(%0, %%rax);"     // Write back C[9] to ci[i+144:i+160]
 
         // round 11
-        "vmovdqu64 160(%1, %%rax), %%xmm18;" // Load M[10] into xmm18
-        "vpxorq %%xmm10, %%xmm11, %%xmm26;"  // C[10] = hiae_vaes_avx512_SIMD_XOR(S[10], S[11])
-        "vaesenc %%xmm18, %%xmm26, %%xmm26;" // C[10] = hiae_vaes_avx512_AESENC(M[10], C[10])
-        "vaesenc %%xmm26, %%xmm7, %%xmm10;"  // S[26] = hiae_vaes_avx512_AESENC(C[10], S[7])
-        "vpxorq %%xmm26, %%xmm3, %%xmm26;"   // C[10] = hiae_vaes_avx512_SIMD_XOR(C[10], S[3])
-        "vpxorq %%xmm13, %%xmm18, %%xmm13;"  // S[13] = hiae_vaes_avx512_SIMD_XOR(S[13], M[10])
-        "vpxorq %%xmm7, %%xmm18, %%xmm7;"    // S[7] = hiae_vaes_avx512_SIMD_XOR(S[7], M[10])
-        "vmovdqu64 %%xmm26, 160(%0, %%rax);" // Write back C[10] to ci[i+160:i+176]
+        "vmovdqu64 160(%1, %%rax), %%xmm18;"     // Load M[10] into xmm18
+        "vpxorq %%xmm10, %%xmm11, %%xmm26;"      // C[10] = hiae_vaes_avx512_SIMD_XOR(S[10], S[11])
+        "vaesenc %%xmm18, %%xmm26, %%xmm26;"     // C[10] = hiae_vaes_avx512_AESENC(M[10], C[10])
+        "vaesenc %%xmm26, %%xmm7, %%xmm10;"      // S[26] = hiae_vaes_avx512_AESENC(C[10], S[7])
+        "vpxorq %%xmm13, %%xmm18, %%xmm13;"      // S[13] = hiae_vaes_avx512_SIMD_XOR(S[13], M[10])
+        "vpxorq %%xmm7, %%xmm18, %%xmm7;"        // S[7] = hiae_vaes_avx512_SIMD_XOR(S[7], M[10])
+        "vpalignr $11, %%xmm3, %%xmm3, %%xmm18;" // M[10] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[3])
+        "vpxorq %%xmm26, %%xmm18, %%xmm26;"      // C[10] = hiae_vaes_avx512_SIMD_XOR(C[10],
+                                                 // hiae_vaes_avx512_ROTL40(S[3]))
+        "vmovdqu64 %%xmm26, 160(%0, %%rax);"     // Write back C[10] to ci[i+160:i+176]
 
         // round 12
-        "vmovdqu64 176(%1, %%rax), %%xmm19;" // Load M[11] into xmm19
-        "vpxorq %%xmm11, %%xmm12, %%xmm27;"  // C[11] = hiae_vaes_avx512_SIMD_XOR(S[11], S[12])
-        "vaesenc %%xmm19, %%xmm27, %%xmm27;" // C[11] = hiae_vaes_avx512_AESENC(M[11], C[11])
-        "vaesenc %%xmm27, %%xmm8, %%xmm11;"  // S[27] = hiae_vaes_avx512_AESENC(C[11], S[8])
-        "vpxorq %%xmm27, %%xmm4, %%xmm27;"   // C[11] = hiae_vaes_avx512_SIMD_XOR(C[11], S[4])
-        "vpxorq %%xmm14, %%xmm19, %%xmm14;"  // S[14] = hiae_vaes_avx512_SIMD_XOR(S[14], M[11])
-        "vpxorq %%xmm8, %%xmm19, %%xmm8;"    // S[8] = hiae_vaes_avx512_SIMD_XOR(S[8], M[11])
-        "vmovdqu64 %%xmm27, 176(%0, %%rax);" // Write back C[11] to ci[i+176:i+192]
+        "vmovdqu64 176(%1, %%rax), %%xmm19;"     // Load M[11] into xmm19
+        "vpxorq %%xmm11, %%xmm12, %%xmm27;"      // C[11] = hiae_vaes_avx512_SIMD_XOR(S[11], S[12])
+        "vaesenc %%xmm19, %%xmm27, %%xmm27;"     // C[11] = hiae_vaes_avx512_AESENC(M[11], C[11])
+        "vaesenc %%xmm27, %%xmm8, %%xmm11;"      // S[27] = hiae_vaes_avx512_AESENC(C[11], S[8])
+        "vpxorq %%xmm14, %%xmm19, %%xmm14;"      // S[14] = hiae_vaes_avx512_SIMD_XOR(S[14], M[11])
+        "vpxorq %%xmm8, %%xmm19, %%xmm8;"        // S[8] = hiae_vaes_avx512_SIMD_XOR(S[8], M[11])
+        "vpalignr $11, %%xmm4, %%xmm4, %%xmm19;" // M[11] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[4])
+        "vpxorq %%xmm27, %%xmm19, %%xmm27;"      // C[11] = hiae_vaes_avx512_SIMD_XOR(C[11],
+                                                 // hiae_vaes_avx512_ROTL40(S[4]))
+        "vmovdqu64 %%xmm27, 176(%0, %%rax);"     // Write back C[11] to ci[i+176:i+192]
 
         // round 13
-        "vmovdqu64 192(%1, %%rax), %%xmm20;" // Load M[12] into xmm20
-        "vpxorq %%xmm12, %%xmm13, %%xmm28;"  // C[12] = hiae_vaes_avx512_SIMD_XOR(S[12], S[13])
-        "vaesenc %%xmm20, %%xmm28, %%xmm28;" // C[12] = hiae_vaes_avx512_AESENC(M[12], C[12])
-        "vaesenc %%xmm28, %%xmm9, %%xmm12;"  // S[28] = hiae_vaes_avx512_AESENC(C[12], S[9])
-        "vpxorq %%xmm28, %%xmm5, %%xmm28;"   // C[12] = hiae_vaes_avx512_SIMD_XOR(C[12], S[5])
-        "vpxorq %%xmm15, %%xmm20, %%xmm15;"  // S[15] = hiae_vaes_avx512_SIMD_XOR(S[15], M[12])
-        "vpxorq %%xmm9, %%xmm20, %%xmm9;"    // S[9] = hiae_vaes_avx512_SIMD_XOR(S[9], M[12])
-        "vmovdqu64 %%xmm28, 192(%0, %%rax);" // Write back C[12] to ci[i+192:i+208]
+        "vmovdqu64 192(%1, %%rax), %%xmm20;"     // Load M[12] into xmm20
+        "vpxorq %%xmm12, %%xmm13, %%xmm28;"      // C[12] = hiae_vaes_avx512_SIMD_XOR(S[12], S[13])
+        "vaesenc %%xmm20, %%xmm28, %%xmm28;"     // C[12] = hiae_vaes_avx512_AESENC(M[12], C[12])
+        "vaesenc %%xmm28, %%xmm9, %%xmm12;"      // S[28] = hiae_vaes_avx512_AESENC(C[12], S[9])
+        "vpxorq %%xmm15, %%xmm20, %%xmm15;"      // S[15] = hiae_vaes_avx512_SIMD_XOR(S[15], M[12])
+        "vpxorq %%xmm9, %%xmm20, %%xmm9;"        // S[9] = hiae_vaes_avx512_SIMD_XOR(S[9], M[12])
+        "vpalignr $11, %%xmm5, %%xmm5, %%xmm20;" // M[12] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[5])
+        "vpxorq %%xmm28, %%xmm20, %%xmm28;"      // C[12] = hiae_vaes_avx512_SIMD_XOR(C[12],
+                                                 // hiae_vaes_avx512_ROTL40(S[5]))
+        "vmovdqu64 %%xmm28, 192(%0, %%rax);"     // Write back C[12] to ci[i+192:i+208]
 
         // round 14
-        "vmovdqu64 208(%1, %%rax), %%xmm21;" // Load M[13] into xmm21
-        "vpxorq %%xmm13, %%xmm14, %%xmm29;"  // C[13] = hiae_vaes_avx512_SIMD_XOR(S[13], S[14])
-        "vaesenc %%xmm21, %%xmm29, %%xmm29;" // C[13] = hiae_vaes_avx512_AESENC(M[13], C[13])
-        "vaesenc %%xmm29, %%xmm10, %%xmm13;" // S[29] = hiae_vaes_avx512_AESENC(C[13], S[10])
-        "vpxorq %%xmm29, %%xmm6, %%xmm29;"   // C[13] = hiae_vaes_avx512_SIMD_XOR(C[13], S[6])
-        "vpxorq %%xmm0, %%xmm21, %%xmm0;"    // S[0] = hiae_vaes_avx512_SIMD_XOR(S[0], M[13])
-        "vpxorq %%xmm10, %%xmm21, %%xmm10;"  // S[10] = hiae_vaes_avx512_SIMD_XOR(S[10], M[13])
-        "vmovdqu64 %%xmm29, 208(%0, %%rax);" // Write back C[13] to ci[i+208:i+224]
+        "vmovdqu64 208(%1, %%rax), %%xmm21;"     // Load M[13] into xmm21
+        "vpxorq %%xmm13, %%xmm14, %%xmm29;"      // C[13] = hiae_vaes_avx512_SIMD_XOR(S[13], S[14])
+        "vaesenc %%xmm21, %%xmm29, %%xmm29;"     // C[13] = hiae_vaes_avx512_AESENC(M[13], C[13])
+        "vaesenc %%xmm29, %%xmm10, %%xmm13;"     // S[29] = hiae_vaes_avx512_AESENC(C[13], S[10])
+        "vpxorq %%xmm0, %%xmm21, %%xmm0;"        // S[0] = hiae_vaes_avx512_SIMD_XOR(S[0], M[13])
+        "vpxorq %%xmm10, %%xmm21, %%xmm10;"      // S[10] = hiae_vaes_avx512_SIMD_XOR(S[10], M[13])
+        "vpalignr $11, %%xmm6, %%xmm6, %%xmm21;" // M[13] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[6])
+        "vpxorq %%xmm29, %%xmm21, %%xmm29;"      // C[13] = hiae_vaes_avx512_SIMD_XOR(C[13],
+                                                 // hiae_vaes_avx512_ROTL40(S[6]))
+        "vmovdqu64 %%xmm29, 208(%0, %%rax);"     // Write back C[13] to ci[i+208:i+224]
 
         // round 15
-        "vmovdqu64 224(%1, %%rax), %%xmm22;" // Load M[14] into xmm22
-        "vpxorq %%xmm14, %%xmm15, %%xmm30;"  // C[14] = hiae_vaes_avx512_SIMD_XOR(S[14], S[15])
-        "vaesenc %%xmm22, %%xmm30, %%xmm30;" // C[14] = hiae_vaes_avx512_AESENC(M[14], C[14])
-        "vaesenc %%xmm30, %%xmm11, %%xmm14;" // S[30] = hiae_vaes_avx512_AESENC(C[14], S[11])
-        "vpxorq %%xmm30, %%xmm7, %%xmm30;"   // C[14] = hiae_vaes_avx512_SIMD_XOR(C[14], S[7])
-        "vpxorq %%xmm1, %%xmm22, %%xmm1;"    // S[1] = hiae_vaes_avx512_SIMD_XOR(S[1], M[14])
-        "vpxorq %%xmm11, %%xmm22, %%xmm11;"  // S[11] = hiae_vaes_avx512_SIMD_XOR(S[11], M[14])
-        "vmovdqu64 %%xmm30, 224(%0, %%rax);" // Write back C[14] to ci[i+224:i+240]
+        "vmovdqu64 224(%1, %%rax), %%xmm22;"     // Load M[14] into xmm22
+        "vpxorq %%xmm14, %%xmm15, %%xmm30;"      // C[14] = hiae_vaes_avx512_SIMD_XOR(S[14], S[15])
+        "vaesenc %%xmm22, %%xmm30, %%xmm30;"     // C[14] = hiae_vaes_avx512_AESENC(M[14], C[14])
+        "vaesenc %%xmm30, %%xmm11, %%xmm14;"     // S[30] = hiae_vaes_avx512_AESENC(C[14], S[11])
+        "vpxorq %%xmm1, %%xmm22, %%xmm1;"        // S[1] = hiae_vaes_avx512_SIMD_XOR(S[1], M[14])
+        "vpxorq %%xmm11, %%xmm22, %%xmm11;"      // S[11] = hiae_vaes_avx512_SIMD_XOR(S[11], M[14])
+        "vpalignr $11, %%xmm7, %%xmm7, %%xmm22;" // M[14] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[7])
+        "vpxorq %%xmm30, %%xmm22, %%xmm30;"      // C[14] = hiae_vaes_avx512_SIMD_XOR(C[14],
+                                                 // hiae_vaes_avx512_ROTL40(S[7]))
+        "vmovdqu64 %%xmm30, 224(%0, %%rax);"     // Write back C[14] to ci[i+224:i+240]
 
         // round 16
-        "vmovdqu64 240(%1, %%rax), %%xmm23;" // Load M[15] into xmm23
-        "vpxorq %%xmm15, %%xmm0, %%xmm31;"   // C[15] = hiae_vaes_avx512_SIMD_XOR(S[15], S[0])
-        "vaesenc %%xmm23, %%xmm31, %%xmm31;" // C[15] = hiae_vaes_avx512_AESENC(M[15], C[15])
-        "vaesenc %%xmm31, %%xmm12, %%xmm15;" // S[31] = hiae_vaes_avx512_AESENC(C[15], S[12])
-        "vpxorq %%xmm31, %%xmm8, %%xmm31;"   // C[15] = hiae_vaes_avx512_SIMD_XOR(C[15], S[8])
-        "vpxorq %%xmm2, %%xmm23, %%xmm2;"    // S[2] = hiae_vaes_avx512_SIMD_XOR(S[2], M[15])
-        "vpxorq %%xmm12, %%xmm23, %%xmm12;"  // S[12] = hiae_vaes_avx512_SIMD_XOR(S[12], M[15])
-        "vmovdqu64 %%xmm31, 240(%0, %%rax);" // Write back C[15] to ci[i+240:i+256]
+        "vmovdqu64 240(%1, %%rax), %%xmm23;"     // Load M[15] into xmm23
+        "vpxorq %%xmm15, %%xmm0, %%xmm31;"       // C[15] = hiae_vaes_avx512_SIMD_XOR(S[15], S[0])
+        "vaesenc %%xmm23, %%xmm31, %%xmm31;"     // C[15] = hiae_vaes_avx512_AESENC(M[15], C[15])
+        "vaesenc %%xmm31, %%xmm12, %%xmm15;"     // S[31] = hiae_vaes_avx512_AESENC(C[15], S[12])
+        "vpxorq %%xmm2, %%xmm23, %%xmm2;"        // S[2] = hiae_vaes_avx512_SIMD_XOR(S[2], M[15])
+        "vpxorq %%xmm12, %%xmm23, %%xmm12;"      // S[12] = hiae_vaes_avx512_SIMD_XOR(S[12], M[15])
+        "vpalignr $11, %%xmm8, %%xmm8, %%xmm23;" // M[15] is dead, reuse it for
+                                                 // hiae_vaes_avx512_ROTL40(S[8])
+        "vpxorq %%xmm31, %%xmm23, %%xmm31;"      // C[15] = hiae_vaes_avx512_SIMD_XOR(C[15],
+                                                 // hiae_vaes_avx512_ROTL40(S[8]))
+        "vmovdqu64 %%xmm31, 240(%0, %%rax);"     // Write back C[15] to ci[i+240:i+256]
 
         "addq $256, %%rax;" // i += 256
         "jmp 1b;"           // Loop back
@@ -3598,9 +3681,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "prefetcht0 576(%1, %%rax);" // Prefetch more data (cache line boundary)
 
         // round 1
-        "vmovdqu64 0(%1, %%rax), %%xmm24;"   // Load C[0] into xmm24
+        "vmovdqu64 0(%1, %%rax), %%xmm24;"       // Load C[0] into xmm24
+        "vpalignr $11, %%xmm9, %%xmm9, %%xmm16;" // M[0] = hiae_vaes_avx512_ROTL40(S[9])
+        "vpxorq %%xmm24, %%xmm16, %%xmm24;"      // C[0] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[9]),
+                                            // C[0])
         "vpxorq %%xmm0, %%xmm1, %%xmm16;"    // M[0] = hiae_vaes_avx512_SIMD_XOR(S[0], S[1])
-        "vpxorq %%xmm24, %%xmm9, %%xmm24;"   // C[0] = hiae_vaes_avx512_SIMD_XOR(S[9], C[0])
         "vaesenc %%xmm24, %%xmm13, %%xmm0;"  // S[16] = hiae_vaes_avx512_AESENC(S[13], C[0])
         "vaesenc %%xmm24, %%xmm16, %%xmm16;" // M[0] = hiae_vaes_avx512_AESENC(C[0], M[0])
         "vpxorq %%xmm3, %%xmm16, %%xmm3;"    // S[3] = hiae_vaes_avx512_SIMD_XOR(S[3], M[0])
@@ -3608,9 +3694,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm16, 0(%0, %%rax);"   // Write back M[0] to mi[i+0:i+16]
 
         // round 2
-        "vmovdqu64 16(%1, %%rax), %%xmm25;"  // Load C[1] into xmm25
+        "vmovdqu64 16(%1, %%rax), %%xmm25;"        // Load C[1] into xmm25
+        "vpalignr $11, %%xmm10, %%xmm10, %%xmm17;" // M[1] = hiae_vaes_avx512_ROTL40(S[10])
+        "vpxorq %%xmm25, %%xmm17, %%xmm25;"        // C[1] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[10]),
+                                            // C[1])
         "vpxorq %%xmm1, %%xmm2, %%xmm17;"    // M[1] = hiae_vaes_avx512_SIMD_XOR(S[1], S[2])
-        "vpxorq %%xmm25, %%xmm10, %%xmm25;"  // C[1] = hiae_vaes_avx512_SIMD_XOR(S[10], C[1])
         "vaesenc %%xmm25, %%xmm14, %%xmm1;"  // S[17] = hiae_vaes_avx512_AESENC(S[14], C[1])
         "vaesenc %%xmm25, %%xmm17, %%xmm17;" // M[1] = hiae_vaes_avx512_AESENC(C[1], M[1])
         "vpxorq %%xmm4, %%xmm17, %%xmm4;"    // S[4] = hiae_vaes_avx512_SIMD_XOR(S[4], M[1])
@@ -3618,9 +3707,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm17, 16(%0, %%rax);"  // Write back M[1] to mi[i+16:i+32]
 
         // round 3
-        "vmovdqu64 32(%1, %%rax), %%xmm26;"  // Load C[2] into xmm26
+        "vmovdqu64 32(%1, %%rax), %%xmm26;"        // Load C[2] into xmm26
+        "vpalignr $11, %%xmm11, %%xmm11, %%xmm18;" // M[2] = hiae_vaes_avx512_ROTL40(S[11])
+        "vpxorq %%xmm26, %%xmm18, %%xmm26;"        // C[2] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[11]),
+                                            // C[2])
         "vpxorq %%xmm2, %%xmm3, %%xmm18;"    // M[2] = hiae_vaes_avx512_SIMD_XOR(S[2], S[3])
-        "vpxorq %%xmm26, %%xmm11, %%xmm26;"  // C[2] = hiae_vaes_avx512_SIMD_XOR(S[11], C[2])
         "vaesenc %%xmm26, %%xmm15, %%xmm2;"  // S[18] = hiae_vaes_avx512_AESENC(S[15], C[2])
         "vaesenc %%xmm26, %%xmm18, %%xmm18;" // M[2] = hiae_vaes_avx512_AESENC(C[2], M[2])
         "vpxorq %%xmm5, %%xmm18, %%xmm5;"    // S[5] = hiae_vaes_avx512_SIMD_XOR(S[5], M[2])
@@ -3628,9 +3720,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm18, 32(%0, %%rax);"  // Write back M[2] to mi[i+32:i+48]
 
         // round 4
-        "vmovdqu64 48(%1, %%rax), %%xmm27;"  // Load C[3] into xmm27
+        "vmovdqu64 48(%1, %%rax), %%xmm27;"        // Load C[3] into xmm27
+        "vpalignr $11, %%xmm12, %%xmm12, %%xmm19;" // M[3] = hiae_vaes_avx512_ROTL40(S[12])
+        "vpxorq %%xmm27, %%xmm19, %%xmm27;"        // C[3] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[12]),
+                                            // C[3])
         "vpxorq %%xmm3, %%xmm4, %%xmm19;"    // M[3] = hiae_vaes_avx512_SIMD_XOR(S[3], S[4])
-        "vpxorq %%xmm27, %%xmm12, %%xmm27;"  // C[3] = hiae_vaes_avx512_SIMD_XOR(S[12], C[3])
         "vaesenc %%xmm27, %%xmm0, %%xmm3;"   // S[19] = hiae_vaes_avx512_AESENC(S[16], C[3])
         "vaesenc %%xmm27, %%xmm19, %%xmm19;" // M[3] = hiae_vaes_avx512_AESENC(C[3], M[3])
         "vpxorq %%xmm6, %%xmm19, %%xmm6;"    // S[6] = hiae_vaes_avx512_SIMD_XOR(S[6], M[3])
@@ -3638,9 +3733,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm19, 48(%0, %%rax);"  // Write back M[3] to mi[i+48:i+64]
 
         // round 5
-        "vmovdqu64 64(%1, %%rax), %%xmm28;"  // Load C[4] into xmm28
+        "vmovdqu64 64(%1, %%rax), %%xmm28;"        // Load C[4] into xmm28
+        "vpalignr $11, %%xmm13, %%xmm13, %%xmm20;" // M[4] = hiae_vaes_avx512_ROTL40(S[13])
+        "vpxorq %%xmm28, %%xmm20, %%xmm28;"        // C[4] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[13]),
+                                            // C[4])
         "vpxorq %%xmm4, %%xmm5, %%xmm20;"    // M[4] = hiae_vaes_avx512_SIMD_XOR(S[4], S[5])
-        "vpxorq %%xmm28, %%xmm13, %%xmm28;"  // C[4] = hiae_vaes_avx512_SIMD_XOR(S[13], C[4])
         "vaesenc %%xmm28, %%xmm1, %%xmm4;"   // S[20] = hiae_vaes_avx512_AESENC(S[17], C[4])
         "vaesenc %%xmm28, %%xmm20, %%xmm20;" // M[4] = hiae_vaes_avx512_AESENC(C[4], M[4])
         "vpxorq %%xmm7, %%xmm20, %%xmm7;"    // S[7] = hiae_vaes_avx512_SIMD_XOR(S[7], M[4])
@@ -3648,9 +3746,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm20, 64(%0, %%rax);"  // Write back M[4] to mi[i+64:i+80]
 
         // round 6
-        "vmovdqu64 80(%1, %%rax), %%xmm29;"  // Load C[5] into xmm29
+        "vmovdqu64 80(%1, %%rax), %%xmm29;"        // Load C[5] into xmm29
+        "vpalignr $11, %%xmm14, %%xmm14, %%xmm21;" // M[5] = hiae_vaes_avx512_ROTL40(S[14])
+        "vpxorq %%xmm29, %%xmm21, %%xmm29;"        // C[5] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[14]),
+                                            // C[5])
         "vpxorq %%xmm5, %%xmm6, %%xmm21;"    // M[5] = hiae_vaes_avx512_SIMD_XOR(S[5], S[6])
-        "vpxorq %%xmm29, %%xmm14, %%xmm29;"  // C[5] = hiae_vaes_avx512_SIMD_XOR(S[14], C[5])
         "vaesenc %%xmm29, %%xmm2, %%xmm5;"   // S[21] = hiae_vaes_avx512_AESENC(S[18], C[5])
         "vaesenc %%xmm29, %%xmm21, %%xmm21;" // M[5] = hiae_vaes_avx512_AESENC(C[5], M[5])
         "vpxorq %%xmm8, %%xmm21, %%xmm8;"    // S[8] = hiae_vaes_avx512_SIMD_XOR(S[8], M[5])
@@ -3658,9 +3759,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm21, 80(%0, %%rax);"  // Write back M[5] to mi[i+80:i+96]
 
         // round 7
-        "vmovdqu64 96(%1, %%rax), %%xmm30;"  // Load C[6] into xmm30
+        "vmovdqu64 96(%1, %%rax), %%xmm30;"        // Load C[6] into xmm30
+        "vpalignr $11, %%xmm15, %%xmm15, %%xmm22;" // M[6] = hiae_vaes_avx512_ROTL40(S[15])
+        "vpxorq %%xmm30, %%xmm22, %%xmm30;"        // C[6] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[15]),
+                                            // C[6])
         "vpxorq %%xmm6, %%xmm7, %%xmm22;"    // M[6] = hiae_vaes_avx512_SIMD_XOR(S[6], S[7])
-        "vpxorq %%xmm30, %%xmm15, %%xmm30;"  // C[6] = hiae_vaes_avx512_SIMD_XOR(S[15], C[6])
         "vaesenc %%xmm30, %%xmm3, %%xmm6;"   // S[22] = hiae_vaes_avx512_AESENC(S[19], C[6])
         "vaesenc %%xmm30, %%xmm22, %%xmm22;" // M[6] = hiae_vaes_avx512_AESENC(C[6], M[6])
         "vpxorq %%xmm9, %%xmm22, %%xmm9;"    // S[9] = hiae_vaes_avx512_SIMD_XOR(S[9], M[6])
@@ -3668,9 +3772,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm22, 96(%0, %%rax);"  // Write back M[6] to mi[i+96:i+112]
 
         // round 8
-        "vmovdqu64 112(%1, %%rax), %%xmm31;" // Load C[7] into xmm31
+        "vmovdqu64 112(%1, %%rax), %%xmm31;"     // Load C[7] into xmm31
+        "vpalignr $11, %%xmm0, %%xmm0, %%xmm23;" // M[7] = hiae_vaes_avx512_ROTL40(S[16])
+        "vpxorq %%xmm31, %%xmm23, %%xmm31;"      // C[7] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[16]),
+                                            // C[7])
         "vpxorq %%xmm7, %%xmm8, %%xmm23;"    // M[7] = hiae_vaes_avx512_SIMD_XOR(S[7], S[8])
-        "vpxorq %%xmm31, %%xmm0, %%xmm31;"   // C[7] = hiae_vaes_avx512_SIMD_XOR(S[16], C[7])
         "vaesenc %%xmm31, %%xmm4, %%xmm7;"   // S[23] = hiae_vaes_avx512_AESENC(S[20], C[7])
         "vaesenc %%xmm31, %%xmm23, %%xmm23;" // M[7] = hiae_vaes_avx512_AESENC(C[7], M[7])
         "vpxorq %%xmm10, %%xmm23, %%xmm10;"  // S[10] = hiae_vaes_avx512_SIMD_XOR(S[10], M[7])
@@ -3678,9 +3785,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm23, 112(%0, %%rax);" // Write back M[7] to mi[i+112:i+128]
 
         // round 9
-        "vmovdqu64 128(%1, %%rax), %%xmm24;" // Load C[8] into xmm24
+        "vmovdqu64 128(%1, %%rax), %%xmm24;"     // Load C[8] into xmm24
+        "vpalignr $11, %%xmm1, %%xmm1, %%xmm16;" // M[8] = hiae_vaes_avx512_ROTL40(S[17])
+        "vpxorq %%xmm24, %%xmm16, %%xmm24;"      // C[8] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[17]),
+                                            // C[8])
         "vpxorq %%xmm8, %%xmm9, %%xmm16;"    // M[8] = hiae_vaes_avx512_SIMD_XOR(S[8], S[9])
-        "vpxorq %%xmm24, %%xmm1, %%xmm24;"   // C[8] = hiae_vaes_avx512_SIMD_XOR(S[17], C[8])
         "vaesenc %%xmm24, %%xmm5, %%xmm8;"   // S[24] = hiae_vaes_avx512_AESENC(S[21], C[8])
         "vaesenc %%xmm24, %%xmm16, %%xmm16;" // M[8] = hiae_vaes_avx512_AESENC(C[8], M[8])
         "vpxorq %%xmm11, %%xmm16, %%xmm11;"  // S[11] = hiae_vaes_avx512_SIMD_XOR(S[11], M[8])
@@ -3688,9 +3798,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm16, 128(%0, %%rax);" // Write back M[8] to mi[i+128:i+144]
 
         // round 10
-        "vmovdqu64 144(%1, %%rax), %%xmm25;" // Load C[9] into xmm25
+        "vmovdqu64 144(%1, %%rax), %%xmm25;"     // Load C[9] into xmm25
+        "vpalignr $11, %%xmm2, %%xmm2, %%xmm17;" // M[9] = hiae_vaes_avx512_ROTL40(S[18])
+        "vpxorq %%xmm25, %%xmm17, %%xmm25;"      // C[9] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[18]),
+                                            // C[9])
         "vpxorq %%xmm9, %%xmm10, %%xmm17;"   // M[9] = hiae_vaes_avx512_SIMD_XOR(S[9], S[10])
-        "vpxorq %%xmm25, %%xmm2, %%xmm25;"   // C[9] = hiae_vaes_avx512_SIMD_XOR(S[18], C[9])
         "vaesenc %%xmm25, %%xmm6, %%xmm9;"   // S[25] = hiae_vaes_avx512_AESENC(S[22], C[9])
         "vaesenc %%xmm25, %%xmm17, %%xmm17;" // M[9] = hiae_vaes_avx512_AESENC(C[9], M[9])
         "vpxorq %%xmm12, %%xmm17, %%xmm12;"  // S[12] = hiae_vaes_avx512_SIMD_XOR(S[12], M[9])
@@ -3698,9 +3811,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm17, 144(%0, %%rax);" // Write back M[9] to mi[i+144:i+160]
 
         // round 11
-        "vmovdqu64 160(%1, %%rax), %%xmm26;" // Load C[10] into xmm26
+        "vmovdqu64 160(%1, %%rax), %%xmm26;"     // Load C[10] into xmm26
+        "vpalignr $11, %%xmm3, %%xmm3, %%xmm18;" // M[10] = hiae_vaes_avx512_ROTL40(S[19])
+        "vpxorq %%xmm26, %%xmm18, %%xmm26;"      // C[10] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[19]),
+                                            // C[10])
         "vpxorq %%xmm10, %%xmm11, %%xmm18;"  // M[10] = hiae_vaes_avx512_SIMD_XOR(S[10], S[11])
-        "vpxorq %%xmm26, %%xmm3, %%xmm26;"   // C[10] = hiae_vaes_avx512_SIMD_XOR(S[19], C[10])
         "vaesenc %%xmm26, %%xmm7, %%xmm10;"  // S[26] = hiae_vaes_avx512_AESENC(S[23], C[10])
         "vaesenc %%xmm26, %%xmm18, %%xmm18;" // M[10] = hiae_vaes_avx512_AESENC(C[10], M[10])
         "vpxorq %%xmm13, %%xmm18, %%xmm13;"  // S[13] = hiae_vaes_avx512_SIMD_XOR(S[13], M[10])
@@ -3708,9 +3824,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm18, 160(%0, %%rax);" // Write back M[10] to mi[i+160:i+176]
 
         // round 12
-        "vmovdqu64 176(%1, %%rax), %%xmm27;" // Load C[11] into xmm27
+        "vmovdqu64 176(%1, %%rax), %%xmm27;"     // Load C[11] into xmm27
+        "vpalignr $11, %%xmm4, %%xmm4, %%xmm19;" // M[11] = hiae_vaes_avx512_ROTL40(S[20])
+        "vpxorq %%xmm27, %%xmm19, %%xmm27;"      // C[11] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[20]),
+                                            // C[11])
         "vpxorq %%xmm11, %%xmm12, %%xmm19;"  // M[11] = hiae_vaes_avx512_SIMD_XOR(S[11], S[12])
-        "vpxorq %%xmm27, %%xmm4, %%xmm27;"   // C[11] = hiae_vaes_avx512_SIMD_XOR(S[20], C[11])
         "vaesenc %%xmm27, %%xmm8, %%xmm11;"  // S[27] = hiae_vaes_avx512_AESENC(S[24], C[11])
         "vaesenc %%xmm27, %%xmm19, %%xmm19;" // M[11] = hiae_vaes_avx512_AESENC(C[11], M[11])
         "vpxorq %%xmm14, %%xmm19, %%xmm14;"  // S[14] = hiae_vaes_avx512_SIMD_XOR(S[14], M[11])
@@ -3718,9 +3837,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm19, 176(%0, %%rax);" // Write back M[11] to mi[i+176:i+192]
 
         // round 13
-        "vmovdqu64 192(%1, %%rax), %%xmm28;" // Load C[12] into xmm28
+        "vmovdqu64 192(%1, %%rax), %%xmm28;"     // Load C[12] into xmm28
+        "vpalignr $11, %%xmm5, %%xmm5, %%xmm20;" // M[12] = hiae_vaes_avx512_ROTL40(S[21])
+        "vpxorq %%xmm28, %%xmm20, %%xmm28;"      // C[12] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[21]),
+                                            // C[12])
         "vpxorq %%xmm12, %%xmm13, %%xmm20;"  // M[12] = hiae_vaes_avx512_SIMD_XOR(S[12], S[13])
-        "vpxorq %%xmm28, %%xmm5, %%xmm28;"   // C[12] = hiae_vaes_avx512_SIMD_XOR(S[21], C[12])
         "vaesenc %%xmm28, %%xmm9, %%xmm12;"  // S[28] = hiae_vaes_avx512_AESENC(S[25], C[12])
         "vaesenc %%xmm28, %%xmm20, %%xmm20;" // M[12] = hiae_vaes_avx512_AESENC(C[12], M[12])
         "vpxorq %%xmm15, %%xmm20, %%xmm15;"  // S[15] = hiae_vaes_avx512_SIMD_XOR(S[15], M[12])
@@ -3728,9 +3850,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm20, 192(%0, %%rax);" // Write back M[12] to mi[i+192:i+208]
 
         // round 14
-        "vmovdqu64 208(%1, %%rax), %%xmm29;" // Load C[13] into xmm29
+        "vmovdqu64 208(%1, %%rax), %%xmm29;"     // Load C[13] into xmm29
+        "vpalignr $11, %%xmm6, %%xmm6, %%xmm21;" // M[13] = hiae_vaes_avx512_ROTL40(S[22])
+        "vpxorq %%xmm29, %%xmm21, %%xmm29;"      // C[13] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[22]),
+                                            // C[13])
         "vpxorq %%xmm13, %%xmm14, %%xmm21;"  // M[13] = hiae_vaes_avx512_SIMD_XOR(S[13], S[14])
-        "vpxorq %%xmm29, %%xmm6, %%xmm29;"   // C[13] = hiae_vaes_avx512_SIMD_XOR(S[22], C[13])
         "vaesenc %%xmm29, %%xmm10, %%xmm13;" // S[29] = hiae_vaes_avx512_AESENC(S[26], C[13])
         "vaesenc %%xmm29, %%xmm21, %%xmm21;" // M[13] = hiae_vaes_avx512_AESENC(C[13], M[13])
         "vpxorq %%xmm0, %%xmm21, %%xmm0;"    // S[16] = hiae_vaes_avx512_SIMD_XOR(S[16], M[13])
@@ -3738,9 +3863,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm21, 208(%0, %%rax);" // Write back M[13] to mi[i+208:i+224]
 
         // round 15
-        "vmovdqu64 224(%1, %%rax), %%xmm30;" // Load C[14] into xmm30
+        "vmovdqu64 224(%1, %%rax), %%xmm30;"     // Load C[14] into xmm30
+        "vpalignr $11, %%xmm7, %%xmm7, %%xmm22;" // M[14] = hiae_vaes_avx512_ROTL40(S[23])
+        "vpxorq %%xmm30, %%xmm22, %%xmm30;"      // C[14] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[23]),
+                                            // C[14])
         "vpxorq %%xmm14, %%xmm15, %%xmm22;"  // M[14] = hiae_vaes_avx512_SIMD_XOR(S[14], S[15])
-        "vpxorq %%xmm30, %%xmm7, %%xmm30;"   // C[14] = hiae_vaes_avx512_SIMD_XOR(S[23], C[14])
         "vaesenc %%xmm30, %%xmm11, %%xmm14;" // S[30] = hiae_vaes_avx512_AESENC(S[27], C[14])
         "vaesenc %%xmm30, %%xmm22, %%xmm22;" // M[14] = hiae_vaes_avx512_AESENC(C[14], M[14])
         "vpxorq %%xmm1, %%xmm22, %%xmm1;"    // S[17] = hiae_vaes_avx512_SIMD_XOR(S[17], M[14])
@@ -3748,9 +3876,12 @@ static void HiAE_dec_vaes(HiAE_state_t *state_opaque, uint8_t *mi, const uint8_t
         "vmovdqu64 %%xmm22, 224(%0, %%rax);" // Write back M[14] to mi[i+224:i+240]
 
         // round 16
-        "vmovdqu64 240(%1, %%rax), %%xmm31;" // Load C[15] into xmm31
+        "vmovdqu64 240(%1, %%rax), %%xmm31;"     // Load C[15] into xmm31
+        "vpalignr $11, %%xmm8, %%xmm8, %%xmm23;" // M[15] = hiae_vaes_avx512_ROTL40(S[24])
+        "vpxorq %%xmm31, %%xmm23, %%xmm31;"      // C[15] =
+                                            // hiae_vaes_avx512_SIMD_XOR(hiae_vaes_avx512_ROTL40(S[24]),
+                                            // C[15])
         "vpxorq %%xmm15, %%xmm0, %%xmm23;"   // M[15] = hiae_vaes_avx512_SIMD_XOR(S[15], S[16])
-        "vpxorq %%xmm31, %%xmm8, %%xmm31;"   // C[15] = hiae_vaes_avx512_SIMD_XOR(S[24], C[15])
         "vaesenc %%xmm31, %%xmm12, %%xmm15;" // S[31] = hiae_vaes_avx512_AESENC(S[28], C[15])
         "vaesenc %%xmm31, %%xmm23, %%xmm23;" // M[15] = hiae_vaes_avx512_AESENC(C[15], M[15])
         "vpxorq %%xmm2, %%xmm23, %%xmm2;"    // S[18] = hiae_vaes_avx512_SIMD_XOR(S[18], M[15])
@@ -3935,6 +4066,8 @@ const HiAE_impl_t hiae_vaes_avx512_impl = { .name                 = "VAES+AVX512
 
 #ifdef __clang__
 #pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
 #endif
 
 #else
@@ -3975,6 +4108,7 @@ const HiAE_impl_t hiae_vaes_avx512_impl = { .name                 = NULL,
 #pragma clang attribute push(__attribute__((target("neon,crypto,aes,fuse-aes"))), \
                              apply_to = function)
 #elif defined(__GNUC__)
+#pragma GCC push_options
 #pragma GCC target("+simd+crypto")
 #endif
 
@@ -4000,6 +4134,7 @@ typedef uint8x16_t hiae_arm_DATA128b;
 #define hiae_arm_SIMD_XOR(a, b) veorq_u8(a, b)
 #define hiae_arm_SIMD_AND(a, b) vandq_u8(a, b)
 #define hiae_arm_SIMD_ZERO_128() vmovq_n_u8(0)
+#define hiae_arm_ROTL40(x) vextq_u8((x), (x), 11)
 #define hiae_arm_XAESL(x, y) vaesmcq_u8(vaeseq_u8(x, y))
 #ifdef HIAE_NEON_ZERO
 #define hiae_arm_AESL(x) hiae_arm_XAESL(HIAE_NEON_ZERO(), x)
@@ -4024,7 +4159,7 @@ static inline hiae_arm_DATA128b hiae_arm_keystream_block(hiae_arm_DATA128b *stat
 {
     M = hiae_arm_SIMD_XOR(
         M, hiae_arm_XAESL(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]));
-    M = hiae_arm_SIMD_XOR(M, state[(P_7 + offset) % STATE]);
+    M = hiae_arm_SIMD_XOR(M, hiae_arm_ROTL40(state[(P_7 + offset) % STATE]));
     return M;
 }
 
@@ -4036,7 +4171,7 @@ static inline hiae_arm_DATA128b hiae_arm_enc_offset(hiae_arm_DATA128b *state, hi
     C = hiae_arm_SIMD_XOR(C, M);
     state[(0 + offset) % STATE] =
         hiae_arm_SIMD_XOR(C, hiae_arm_AESL(state[(P_4 + offset) % STATE]));
-    C                             = hiae_arm_SIMD_XOR(C, state[(P_7 + offset) % STATE]);
+    C = hiae_arm_SIMD_XOR(C, hiae_arm_ROTL40(state[(P_7 + offset) % STATE]));
     state[(I_1 + offset) % STATE] = hiae_arm_SIMD_XOR(state[(I_1 + offset) % STATE], M);
     state[(I_2 + offset) % STATE] = hiae_arm_SIMD_XOR(state[(I_2 + offset) % STATE], M);
     return C;
@@ -4047,7 +4182,7 @@ static inline hiae_arm_DATA128b hiae_arm_dec_offset(hiae_arm_DATA128b *state,
                                                     int offset)
 {
     tmp[offset] = hiae_arm_XAESL(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
-    hiae_arm_DATA128b M = hiae_arm_SIMD_XOR(state[(P_7 + offset) % STATE], C);
+    hiae_arm_DATA128b M = hiae_arm_SIMD_XOR(hiae_arm_ROTL40(state[(P_7 + offset) % STATE]), C);
     // Not hiae_arm_AESL(): with GCC, a fresh zero makes this loop slower on Neoverse N1.
     state[(0 + offset) % STATE] = hiae_arm_SIMD_XOR(
         M, hiae_arm_XAESL(state[(P_4 + offset) % STATE], hiae_arm_SIMD_ZERO_128()));
@@ -4563,6 +4698,8 @@ const HiAE_impl_t hiae_arm_impl = { .name                 = "ARM NEON",
 
 #ifdef __clang__
 #pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
 #endif
 
 #else
@@ -4606,6 +4743,7 @@ const HiAE_impl_t hiae_arm_impl = { .name                 = NULL,
 #pragma clang attribute push(__attribute__((target("neon,crypto,aes,sha3,fuse-aes"))), \
                              apply_to = function)
 #elif defined(__GNUC__)
+#pragma GCC push_options
 #if __GNUC__ < 14
 #pragma GCC target("arch=armv8.2-a+simd+crypto+sha3")
 #else
@@ -4636,6 +4774,7 @@ typedef uint8x16_t hiae_arm_sha3_DATA128b;
 #define hiae_arm_sha3_SIMD_AND(a, b) vandq_u8(a, b)
 #define hiae_arm_sha3_SIMD_XOR3(a, b, c) veor3q_u8(a, b, c)
 #define hiae_arm_sha3_SIMD_ZERO_128() vmovq_n_u8(0)
+#define hiae_arm_sha3_ROTL40(x) vextq_u8((x), (x), 11)
 #define hiae_arm_sha3_XAESL(x, y) vaesmcq_u8(vaeseq_u8(x, y))
 #ifdef HIAE_NEON_ZERO
 #define hiae_arm_sha3_AESL(x) hiae_arm_sha3_XAESL(HIAE_NEON_ZERO(), x)
@@ -4660,7 +4799,7 @@ hiae_arm_sha3_keystream_block(hiae_arm_sha3_DATA128b *state, hiae_arm_sha3_DATA1
 {
     hiae_arm_sha3_DATA128b tmp =
         hiae_arm_sha3_XAESL(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
-    M = hiae_arm_sha3_SIMD_XOR3(tmp, M, state[(P_7 + offset) % STATE]);
+    M = hiae_arm_sha3_SIMD_XOR3(tmp, M, hiae_arm_sha3_ROTL40(state[(P_7 + offset) % STATE]));
     return M;
 }
 
@@ -4672,7 +4811,7 @@ static inline hiae_arm_sha3_DATA128b hiae_arm_sha3_enc_offset(hiae_arm_sha3_DATA
     C = hiae_arm_sha3_SIMD_XOR(C, M);
     state[(0 + offset) % STATE] =
         hiae_arm_sha3_SIMD_XOR(C, hiae_arm_sha3_AESL(state[(P_4 + offset) % STATE]));
-    C                             = hiae_arm_sha3_SIMD_XOR(C, state[(P_7 + offset) % STATE]);
+    C = hiae_arm_sha3_SIMD_XOR(C, hiae_arm_sha3_ROTL40(state[(P_7 + offset) % STATE]));
     state[(I_1 + offset) % STATE] = hiae_arm_sha3_SIMD_XOR(state[(I_1 + offset) % STATE], M);
     state[(I_2 + offset) % STATE] = hiae_arm_sha3_SIMD_XOR(state[(I_2 + offset) % STATE], M);
     return C;
@@ -4683,7 +4822,8 @@ static inline hiae_arm_sha3_DATA128b hiae_arm_sha3_dec_offset(hiae_arm_sha3_DATA
                                                               hiae_arm_sha3_DATA128b C, int offset)
 {
     tmp[offset] = hiae_arm_sha3_XAESL(state[(P_0 + offset) % STATE], state[(P_1 + offset) % STATE]);
-    hiae_arm_sha3_DATA128b M = hiae_arm_sha3_SIMD_XOR(state[(P_7 + offset) % STATE], C);
+    hiae_arm_sha3_DATA128b M =
+        hiae_arm_sha3_SIMD_XOR(hiae_arm_sha3_ROTL40(state[(P_7 + offset) % STATE]), C);
     state[(0 + offset) % STATE] =
         hiae_arm_sha3_SIMD_XOR(M, hiae_arm_sha3_AESL(state[(P_4 + offset) % STATE]));
     M                             = hiae_arm_sha3_SIMD_XOR(M, tmp[offset]);
@@ -5214,6 +5354,8 @@ const HiAE_impl_t hiae_arm_sha3_impl = { .name                 = "ARM SHA3",
 
 #ifdef __clang__
 #pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
 #endif
 
 #else
@@ -5275,6 +5417,8 @@ typedef struct CPUFeatures {
     int has_avx;
     int has_avx2;
     int has_avx512f;
+    int has_avx512vl;
+    int has_avx512bw;
     int has_aesni;
     int has_vaes;
     int has_altivec;
@@ -5286,6 +5430,8 @@ static const char  *forced_impl_name = NULL;
 
 #define CPUID_EBX_AVX2 0x00000020
 #define CPUID_EBX_AVX512F 0x00010000
+#define CPUID_EBX_AVX512BW 0x40000000
+#define CPUID_EBX_AVX512VL 0x80000000
 
 #define CPUID_ECX_AESNI 0x02000000
 #define CPUID_ECX_XSAVE 0x04000000
@@ -5426,7 +5572,9 @@ static int _runtime_intel_cpu_features(CPUFeatures *const cpu_features)
         if ((cpu_info7[1] & CPUID_EBX_AVX512F) == CPUID_EBX_AVX512F &&
             (xcr0 & (XCR0_OPMASK | XCR0_ZMM_HI256 | XCR0_HI16_ZMM)) ==
                 (XCR0_OPMASK | XCR0_ZMM_HI256 | XCR0_HI16_ZMM)) {
-            cpu_features->has_avx512f = 1;
+            cpu_features->has_avx512f  = 1;
+            cpu_features->has_avx512vl = (cpu_info7[1] & CPUID_EBX_AVX512VL) != 0x0;
+            cpu_features->has_avx512bw = (cpu_info7[1] & CPUID_EBX_AVX512BW) != 0x0;
         }
         /* LCOV_EXCL_STOP */
     }
@@ -5623,7 +5771,8 @@ static void hiae_init_dispatch(void)
 
     // Select best available implementation based on CPU features
 #if defined(__x86_64__) || defined(_M_X64)
-    if (_cpu_features.has_avx512f && _cpu_features.has_vaes && hiae_vaes_avx512_impl.init != NULL) {
+    if (_cpu_features.has_avx512f && _cpu_features.has_avx512vl && _cpu_features.has_avx512bw &&
+        _cpu_features.has_vaes && hiae_vaes_avx512_impl.init != NULL) {
         hiae_impl = (HiAE_impl_t *) &hiae_vaes_avx512_impl;
     } else if (_cpu_features.has_aesni && _cpu_features.has_avx && hiae_aesni_impl.init != NULL) {
         hiae_impl = (HiAE_impl_t *) &hiae_aesni_impl;
