@@ -1312,36 +1312,46 @@ static int doit(Context *context)
     return ret == -2 ? 0 : -1;
 }
 
+static void print_usage(FILE *out)
+{
+    fputs(
+        "twice " VERSION_STRING
+        " usage:\n"
+        "\n"
+        "twice genkey [keyfile]\t# Generate encryption key (default: vpn.key)\n"
+        "twice --help|--version\t# Show this help or the version\n"
+        "\n"
+        "twice\t\"server\"\n\t<vpn server ip or name>|\"auto\"\n\t<vpn "
+        "server port>|\"auto\"\n\t<tun interface>|\"auto\"\n\t<local tun "
+        "ip>|\"auto\"\n\t<remote tun ip>|\"auto\"\n\t<external ip>|\"auto\"\n\t\"noipv6\"|\"auto\""
+        "\n\n"
+        "twice\t\"client\"\n\t<vpn server ip or name>\n\t<vpn server "
+        "port>|\"auto\"\n\t<tun interface>|\"auto\"\n\t<local tun "
+        "ip>|\"auto\"\n\t<remote tun ip>|\"auto\"\n\t<gateway ip>|\"auto\"\n\t\"noipv6\"|\"auto\""
+        "\n\n"
+        "Options:\n"
+        "\t-k, --key <file>\tPath to 256-bit key file for encryption\n"
+        "\t-m, --mtu <mtu>\t\tSet TUN interface MTU (default: 1420)\n"
+        "\t-d, --discover-mtu\tAutomatically discover optimal MTU (client only)\n"
+        "\t-h, --help\t\tShow this help\n"
+        "\t--version\t\tShow the version\n\n"
+        "Example:\n\n[server]\n"
+        "\tsudo ./twice server auto\t# listen on UDP port 41194\n"
+        "\tsudo ./twice -k vpn.key server auto\t# with encryption\n"
+        "\tsudo ./twice -m 1380 server auto\t# with custom MTU\n\n[client]\n"
+        "\tsudo ./twice client 34.216.127.34\n"
+        "\tsudo ./twice -k vpn.key client 34.216.127.34\t# with encryption\n"
+        "\tsudo ./twice -d client 34.216.127.34\t# with MTU discovery\n"
+        "\tsudo ./twice --mtu 1380 client 34.216.127.34\n\n"
+        "Generate encryption key:\n"
+        "\t./twice genkey\t\t# creates vpn.key\n"
+        "\t./twice genkey mykey.key\t# creates mykey.key\n",
+        out);
+}
+
 __attribute__((noreturn)) static void usage(void)
 {
-    puts("twice " VERSION_STRING
-         " usage:\n"
-         "\n"
-         "twice genkey [keyfile]\t# Generate encryption key (default: vpn.key)\n"
-         "\n"
-         "twice\t\"server\"\n\t<vpn server ip or name>|\"auto\"\n\t<vpn "
-         "server port>|\"auto\"\n\t<tun interface>|\"auto\"\n\t<local tun "
-         "ip>|\"auto\"\n\t<remote tun ip>|\"auto\"\n\t<external ip>|\"auto\"\n\t\"noipv6\"|\"auto\""
-         "\n\n"
-         "twice\t\"client\"\n\t<vpn server ip or name>\n\t<vpn server "
-         "port>|\"auto\"\n\t<tun interface>|\"auto\"\n\t<local tun "
-         "ip>|\"auto\"\n\t<remote tun ip>|\"auto\"\n\t<gateway ip>|\"auto\"\n\t\"noipv6\"|\"auto\""
-         "\n\n"
-         "Options:\n"
-         "\t-k, --key <file>\tPath to 256-bit key file for encryption\n"
-         "\t-m, --mtu <mtu>\t\tSet TUN interface MTU (default: 1420)\n"
-         "\t-d, --discover-mtu\tAutomatically discover optimal MTU (client only)\n\n"
-         "Example:\n\n[server]\n"
-         "\tsudo ./twice server auto\t# listen on UDP port 41194\n"
-         "\tsudo ./twice -k vpn.key server auto\t# with encryption\n"
-         "\tsudo ./twice -m 1380 server auto\t# with custom MTU\n\n[client]\n"
-         "\tsudo ./twice client 34.216.127.34\n"
-         "\tsudo ./twice -k vpn.key client 34.216.127.34\t# with encryption\n"
-         "\tsudo ./twice -d client 34.216.127.34\t# with MTU discovery\n"
-         "\tsudo ./twice --mtu 1380 client 34.216.127.34\n\n"
-         "Generate encryption key:\n"
-         "\t./twice genkey\t\t# creates vpn.key\n"
-         "\t./twice genkey mykey.key\t# creates mykey.key\n");
+    print_usage(stderr);
     exit(254);
 }
 
@@ -1497,6 +1507,12 @@ int main(int argc, char *argv[])
                     strcmp(argv[arg_start], "--discover-mtu") == 0)) {
             context->mtu_discovery = 1;
             arg_start++;
+        } else if (strcmp(argv[arg_start], "-h") == 0 || strcmp(argv[arg_start], "--help") == 0) {
+            print_usage(stdout);
+            exit(0);
+        } else if (strcmp(argv[arg_start], "--version") == 0) {
+            puts("twice " VERSION_STRING);
+            exit(0);
         } else {
             fprintf(stderr, "Unknown option: %s\n", argv[arg_start]);
             usage();

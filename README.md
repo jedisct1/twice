@@ -77,6 +77,7 @@ sudo ./twice client <server-ip> 41194
 
 ```
 twice genkey [keyfile]                  # Generate 256-bit encryption key
+twice --help | --version                # Show the usage or the version
 twice [-k <keyfile>] [-m <mtu>] [-d] server [bind-ip|auto] [port|auto] [tun-interface|auto] [local-tun-ip|auto] [remote-tun-ip|auto] [external-ip|auto] [noipv6|auto]
 twice [-k <keyfile>] [-m <mtu>] [-d] client <server-ip> [port|auto] [tun-interface|auto] [local-tun-ip|auto] [remote-tun-ip|auto] [gateway-ip|auto] [noipv6|auto]
 ```
@@ -85,6 +86,8 @@ twice [-k <keyfile>] [-m <mtu>] [-d] client <server-ip> [port|auto] [tun-interfa
 - `-k, --key <file>`: Path to 256-bit key file for encryption
 - `-m, --mtu <mtu>`: Set TUN interface MTU in bytes (default: 1420, range: 68-9000)
 - `-d, --discover-mtu`: Automatically discover optimal MTU (client only)
+- `-h, --help`: Show the usage and exit
+- `--version`: Show the version and exit
 
 **Arguments:**
 - `bind-ip` (server only): IP address to bind to (default: all IPv4 addresses on most systems; use `::` to also accept clients connecting over IPv6, though on OpenBSD and DragonFly that accepts IPv6 clients only)
