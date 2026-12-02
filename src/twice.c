@@ -48,6 +48,7 @@ typedef struct Context_ {
     struct sockaddr_storage client_addr;
     socklen_t               client_addr_len;
     int                     client_connected;
+    unsigned int            reconnect_attempts;
     uint64_t                packet_random;      // Random value for packet header
     uint64_t                packet_counter;     // Counter for packet header
     uint8_t                 key[HIAE_KEYBYTES]; // Encryption key (all-zero if no key file)
@@ -417,7 +418,17 @@ static int refresh_ext_gw(Context *context)
     ep = get_endpoint_gw_ip(context->server_ip, context->server_is_ipv6, context->if_name,
                             ext_gw_ip, sizeof ext_gw_ip);
     if (ep == 2 && get_default_gw_ip(ext_gw_ip, sizeof ext_gw_ip, context->server_is_ipv6) != 0) {
-        /* No default router to switch to, so keep the one we had */
+        char gw_check[64];
+        int  gw_ep;
+
+        if (context->ext_gw_ip[0] == 0) {
+            return -1;
+        }
+        gw_ep = get_endpoint_gw_ip(context->ext_gw_ip, context->server_is_ipv6, context->if_name,
+                                   gw_check, sizeof gw_check);
+        if (gw_ep < 0 || gw_ep == 2) {
+            return -1;
+        }
         snprintf(ext_gw_ip, sizeof ext_gw_ip, "%s", context->ext_gw_ip);
     }
     if (ep < 0 || (ep == 2 && ext_gw_ip[0] == 0)) {
@@ -500,13 +511,16 @@ static int client_reconnect(Context *context)
     if (context->is_server) {
         return 0;
     }
-    unsigned int i;
-    for (i = 0; exit_signal_received == 0 && i < RECONNECT_ATTEMPTS; i++) {
-        puts("Trying to reconnect");
-        sleep(i > 3 ? 3 : i);
+    while (exit_signal_received == 0 && context->reconnect_attempts < RECONNECT_ATTEMPTS) {
+        unsigned int delay;
+
+        context->reconnect_attempts++;
+        delay = context->reconnect_attempts > 3 ? 3 : context->reconnect_attempts;
+        sleep(delay);
         if (exit_signal_received != 0) {
             return -2;
         }
+        puts("Trying to reconnect");
         if (client_connect(context) == 0) {
             return 0;
         }
@@ -874,6 +888,7 @@ static int recv_mtu_probe(Context *context, int expected_size, int timeout_ms)
 
         // Check if data length matches expected size
         if (data_len == (size_t) expected_size) {
+            context->reconnect_attempts = 0;
             return 1; // Success
         }
     }
@@ -1263,6 +1278,8 @@ static int event_loop(Context *context)
                 return client_reconnect(context);
             }
 
+            context->reconnect_attempts = 0;
+
             // Process packet through reordering system
             reorder_process_packet(context, recv_random, recv_counter, final_data, data_len);
         }
@@ -1296,7 +1313,8 @@ static int doit(Context *context)
             .events = POLLIN,
         };
     }
-    if (!context->is_server && (ret = client_reconnect(context)) != 0) {
+    if (!context->is_server && client_connect(context) != 0 &&
+        (ret = client_reconnect(context)) != 0) {
         if (ret == -2) {
             return 0;
         }
