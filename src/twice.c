@@ -1429,9 +1429,12 @@ static int resolve_ip(char *ip, size_t sizeof_ip, const char *ip_or_name)
 
 int main(int argc, char *argv[])
 {
-    Context *context;
-    int      arg_start = 1;
-    int      ret;
+    Context    *context;
+    const char *pos[8];
+    int         pos_count = 0;
+    int         end_opts  = 0;
+    int         i         = 1;
+    int         ret;
 
     if (argc < 2) {
         usage();
@@ -1500,83 +1503,96 @@ int main(int argc, char *argv[])
     // Initialize packet counter
     context->packet_counter = 0;
 
-    // Parse command-line options
-    while (arg_start < argc && argv[arg_start][0] == '-') {
-        if ((strcmp(argv[arg_start], "-k") == 0 || strcmp(argv[arg_start], "--key") == 0)) {
-            if (arg_start + 1 >= argc) {
-                fprintf(stderr, "Key option requires a file path\n");
+    while (i < argc) {
+        if (!end_opts && argv[i][0] == '-' && argv[i][1] != '\0') {
+            if (strcmp(argv[i], "--") == 0) {
+                end_opts = 1;
+                i++;
+            } else if (strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--key") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Key option requires a file path\n");
+                    cleanup_context(context);
+                    free(context);
+                    return 1;
+                }
+                context->key_file = argv[i + 1];
+                i += 2;
+            } else if (strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--mtu") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "MTU option requires a value\n");
+                    cleanup_context(context);
+                    free(context);
+                    return 1;
+                }
+                context->tun_mtu = atoi(argv[i + 1]);
+                if (context->tun_mtu < 68 || context->tun_mtu > 9000) {
+                    fprintf(stderr, "Invalid MTU value: %d (must be between 68 and 9000)\n",
+                            context->tun_mtu);
+                    cleanup_context(context);
+                    free(context);
+                    return 1;
+                }
+                context->mtu_discovery = 0;
+                i += 2;
+            } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--discover-mtu") == 0) {
+                context->mtu_discovery = 1;
+                i++;
+            } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+                print_usage(stdout);
                 cleanup_context(context);
                 free(context);
-                return 1;
-            }
-            context->key_file = argv[arg_start + 1];
-            arg_start += 2;
-        } else if ((strcmp(argv[arg_start], "-m") == 0 || strcmp(argv[arg_start], "--mtu") == 0)) {
-            if (arg_start + 1 >= argc) {
-                fprintf(stderr, "MTU option requires a value\n");
+                return 0;
+            } else if (strcmp(argv[i], "--version") == 0) {
+                puts("twice " VERSION_STRING);
                 cleanup_context(context);
                 free(context);
-                return 1;
-            }
-            context->tun_mtu = atoi(argv[arg_start + 1]);
-            if (context->tun_mtu < 68 || context->tun_mtu > 9000) {
-                fprintf(stderr, "Invalid MTU value: %d (must be between 68 and 9000)\n",
-                        context->tun_mtu);
+                return 0;
+            } else {
+                fprintf(stderr, "Unknown option: %s\n", argv[i]);
                 cleanup_context(context);
                 free(context);
-                return 1;
+                usage();
             }
-            context->mtu_discovery = 0; // Disable discovery if MTU is manually set
-            arg_start += 2;
-        } else if ((strcmp(argv[arg_start], "-d") == 0 ||
-                    strcmp(argv[arg_start], "--discover-mtu") == 0)) {
-            context->mtu_discovery = 1;
-            arg_start++;
-        } else if (strcmp(argv[arg_start], "-h") == 0 || strcmp(argv[arg_start], "--help") == 0) {
-            print_usage(stdout);
-            exit(0);
-        } else if (strcmp(argv[arg_start], "--version") == 0) {
-            puts("twice " VERSION_STRING);
-            exit(0);
         } else {
-            fprintf(stderr, "Unknown option: %s\n", argv[arg_start]);
-            usage();
+            if (pos_count >= (int) (sizeof pos / sizeof pos[0])) {
+                cleanup_context(context);
+                free(context);
+                usage();
+            }
+            pos[pos_count++] = argv[i++];
         }
     }
 
-    if (argc - arg_start < 1 || argc - arg_start > 8 ||
-        (strcmp(argv[arg_start], "server") != 0 && strcmp(argv[arg_start], "client") != 0)) {
+    if (pos_count < 1 || (strcmp(pos[0], "server") != 0 && strcmp(pos[0], "client") != 0)) {
+        cleanup_context(context);
+        free(context);
         usage();
     }
 
-    context->is_server = strcmp(argv[arg_start], "server") == 0;
+    context->is_server = strcmp(pos[0], "server") == 0;
 
-    context->server_ip_or_name = (argc <= arg_start + 1 || strcmp(argv[arg_start + 1], "auto") == 0)
-                                     ? NULL
-                                     : argv[arg_start + 1];
+    context->server_ip_or_name = (pos_count <= 1 || strcmp(pos[1], "auto") == 0) ? NULL : pos[1];
     if (context->server_ip_or_name == NULL && !context->is_server) {
+        cleanup_context(context);
+        free(context);
         usage();
     }
-    context->server_port      = (argc <= arg_start + 2 || strcmp(argv[arg_start + 2], "auto") == 0)
-                                    ? DEFAULT_PORT
-                                    : argv[arg_start + 2];
-    context->wanted_if_name   = (argc <= arg_start + 3 || strcmp(argv[arg_start + 3], "auto") == 0)
-                                    ? NULL
-                                    : argv[arg_start + 3];
-    context->local_tun_ip     = (argc <= arg_start + 4 || strcmp(argv[arg_start + 4], "auto") == 0)
+    context->server_port = (pos_count <= 2 || strcmp(pos[2], "auto") == 0) ? DEFAULT_PORT : pos[2];
+    context->wanted_if_name   = (pos_count <= 3 || strcmp(pos[3], "auto") == 0) ? NULL : pos[3];
+    context->local_tun_ip     = (pos_count <= 4 || strcmp(pos[4], "auto") == 0)
                                     ? (context->is_server ? DEFAULT_SERVER_IP : DEFAULT_CLIENT_IP)
-                                    : argv[arg_start + 4];
-    context->remote_tun_ip    = (argc <= arg_start + 5 || strcmp(argv[arg_start + 5], "auto") == 0)
+                                    : pos[4];
+    context->remote_tun_ip    = (pos_count <= 5 || strcmp(pos[5], "auto") == 0)
                                     ? (context->is_server ? DEFAULT_CLIENT_IP : DEFAULT_SERVER_IP)
-                                    : argv[arg_start + 5];
-    context->wanted_ext_gw_ip = (argc <= arg_start + 6 || strcmp(argv[arg_start + 6], "auto") == 0)
-                                    ? NULL
-                                    : argv[arg_start + 6];
+                                    : pos[5];
+    context->wanted_ext_gw_ip = (pos_count <= 6 || strcmp(pos[6], "auto") == 0) ? NULL : pos[6];
     context->wanted_ipv6      = 1;
-    if (argc > arg_start + 7) {
-        if (strcmp(argv[arg_start + 7], "noipv6") == 0) {
+    if (pos_count > 7) {
+        if (strcmp(pos[7], "noipv6") == 0) {
             context->wanted_ipv6 = 0;
-        } else if (strcmp(argv[arg_start + 7], "auto") != 0) {
+        } else if (strcmp(pos[7], "auto") != 0) {
+            cleanup_context(context);
+            free(context);
             usage();
         }
     }
@@ -1629,7 +1645,12 @@ int main(int argc, char *argv[])
 
     context->tun_fd = tun_create(context->if_name, context->wanted_if_name);
     if (context->tun_fd == -1) {
-        perror("tun device creation");
+        if (context->wanted_if_name != NULL) {
+            fprintf(stderr, "Unable to create tun device [%s]: %s\n", context->wanted_if_name,
+                    strerror(errno));
+        } else {
+            perror("tun device creation");
+        }
         cleanup_context(context);
         free(context);
         return 1;
