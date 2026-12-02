@@ -91,8 +91,8 @@ twice [-k <keyfile>] [-m <mtu>] [-d] client <server-ip> [port|auto] [tun-interfa
 - `server-ip` (client only): VPN server IP address
 - `port`: UDP port number (default: 41194)
 - `tun-interface`: TUN interface name (default: auto-assigned)
-- `local-tun-ip`: Local tunnel IP address (default: 192.168.192.254 for server, 192.168.192.1 for client)
-- `remote-tun-ip`: Remote tunnel IP address (default: 192.168.192.1 for server, 192.168.192.254 for client)
+- `local-tun-ip`: Local tunnel IP address (default: 192.168.193.254 for server, 192.168.193.1 for client)
+- `remote-tun-ip`: Remote tunnel IP address (default: 192.168.193.1 for server, 192.168.193.254 for client)
 - `external-ip`: External interface IP (server) or gateway IP (client) for routing. The gateway is ignored on Linux.
 - `noipv6`: keep IPv6 out of the tunnel. On the client, IPv6 is then blocked so it can't leak. On the server, IPv6 is left untouched.
 

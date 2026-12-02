@@ -605,9 +605,6 @@ static void reorder_check_timeouts(Context *context)
     // counter (rather than to whichever timed-out slot is found first) keeps
     // deliveries ordered and never strands a lower-numbered buffered packet.
     if (have_old && have_min && min_counter > state->expected_counter) {
-        fprintf(stderr, "Timeout: skipping from counter %llu to %llu (lost %llu packets)\n",
-                (unsigned long long) state->expected_counter, (unsigned long long) min_counter,
-                (unsigned long long) (min_counter - state->expected_counter));
         state->packets_lost += (min_counter - state->expected_counter);
         state->expected_counter = min_counter;
         state->window_base      = min_counter;
@@ -728,10 +725,6 @@ static int reorder_process_packet(Context *context, uint64_t random_value, uint6
     // Packet is in the future
     if (counter >= state->expected_counter + REORDER_WINDOW_SIZE) {
         // Too far ahead - we've likely lost many packets
-        fprintf(stderr, "Packet too far ahead: expected %llu, got %llu. Advancing window.\n",
-                (unsigned long long) state->expected_counter, (unsigned long long) counter);
-
-        // Record lost packets
         state->packets_lost += (counter - state->expected_counter);
 
         // Advance window
@@ -1601,6 +1594,11 @@ int main(int argc, char *argv[])
         return 1;
     }
     printf("Interface: [%s]\n", context->if_name);
+    if (tun_ips_in_use(context->if_name, context->local_tun_ip, context->remote_tun_ip) != 0) {
+        cleanup_context(context);
+        free(context);
+        return 1;
+    }
 
     // Adjust MTU for encryption overhead
     int effective_mtu = get_effective_tun_mtu(context->tun_mtu, context->key_loaded);
