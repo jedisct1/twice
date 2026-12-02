@@ -16,6 +16,7 @@ A lightweight, blazing-fast VPN implementation based on [dsvpn](https://github.c
 - Cross-platform support (Linux, macOS, BSD variants)
 - Simple client/server architecture
 - Automatic routing and firewall configuration
+- IPv6 goes through the tunnel when the server can forward it, and never leaks otherwise
 
 ## Security
 
@@ -76,8 +77,8 @@ sudo ./twice client <server-ip> 41194
 
 ```
 twice genkey [keyfile]                  # Generate 256-bit encryption key
-twice [-k <keyfile>] [-m <mtu>] [-d] server [bind-ip|auto] [port|auto] [tun-interface|auto] [local-tun-ip|auto] [remote-tun-ip|auto] [external-ip|auto]
-twice [-k <keyfile>] [-m <mtu>] [-d] client <server-ip> [port|auto] [tun-interface|auto] [local-tun-ip|auto] [remote-tun-ip|auto] [gateway-ip|auto]
+twice [-k <keyfile>] [-m <mtu>] [-d] server [bind-ip|auto] [port|auto] [tun-interface|auto] [local-tun-ip|auto] [remote-tun-ip|auto] [external-ip|auto] [noipv6|auto]
+twice [-k <keyfile>] [-m <mtu>] [-d] client <server-ip> [port|auto] [tun-interface|auto] [local-tun-ip|auto] [remote-tun-ip|auto] [gateway-ip|auto] [noipv6|auto]
 ```
 
 **Options:**
@@ -86,15 +87,32 @@ twice [-k <keyfile>] [-m <mtu>] [-d] client <server-ip> [port|auto] [tun-interfa
 - `-d, --discover-mtu`: Automatically discover optimal MTU (client only)
 
 **Arguments:**
-- `bind-ip` (server only): IP address to bind to (default: all interfaces)
+- `bind-ip` (server only): IP address to bind to (default: all IPv4 addresses on most systems; use `::` to also accept clients connecting over IPv6, though on OpenBSD and DragonFly that accepts IPv6 clients only)
 - `server-ip` (client only): VPN server IP address
 - `port`: UDP port number (default: 41194)
 - `tun-interface`: TUN interface name (default: auto-assigned)
 - `local-tun-ip`: Local tunnel IP address (default: 192.168.192.254 for server, 192.168.192.1 for client)
 - `remote-tun-ip`: Remote tunnel IP address (default: 192.168.192.1 for server, 192.168.192.254 for client)
-- `external-ip`: External interface IP (server) or gateway IP (client) for routing
+- `external-ip`: External interface IP (server) or gateway IP (client) for routing. The gateway is ignored on Linux.
+- `noipv6`: keep IPv6 out of the tunnel. On the client, IPv6 is then blocked so it can't leak. On the server, IPv6 is left untouched.
 
 Use "auto" for any parameter to use default values.
+
+### IPv6
+
+IPv6 works out of the box: the client sends it through the tunnel, just like IPv4.
+The server needs IPv6 connectivity to pass it on.
+If it has none, the client's IPv6 traffic is dropped rather than sent outside the VPN, and most apps fall back to IPv4.
+
+On the server:
+- Linux: make sure `ip6tables` with NAT support is installed, and twice takes care of the rest.
+- OpenBSD: add the PF rules twice prints at startup.
+- Other systems: set up IPv6 NAT yourself.
+
+To accept clients connecting over IPv6, start the server with `::` as the bind address.
+
+To turn IPv6 off, pass `noipv6` as the last argument, for example `twice client 203.0.113.10 auto auto auto auto auto noipv6`.
+On the client, IPv6 is then blocked entirely.
 
 ## Encryption Setup
 
