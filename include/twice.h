@@ -7,6 +7,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 
+#include <arpa/inet.h>
 #include <net/if.h>
 #include <netinet/in.h>
 
@@ -62,6 +63,7 @@
 #define MTU_PROBE_TIMEOUT_MS 500              // Timeout for each probe
 #define MTU_PROBE_RETRIES 2                   // Number of retries per size
 #define MTU_OVERHEAD 46                       // UDP + IP + encapsulation overhead
+#define MTU_MIN_IPV6 1280
 
 // Reordering parameters
 #define REORDER_WINDOW_SIZE 1024     // Large buffer for severe reordering

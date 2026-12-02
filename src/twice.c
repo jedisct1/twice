@@ -12,25 +12,37 @@ int HiAE_mac(const uint8_t *key, const uint8_t *nonce, const uint8_t *data, size
 
 static const int POLLFD_TUN = 0, POLLFD_UDP = 1, POLLFD_COUNT = 2;
 
+#define MAX_CMDS 32
+#define CMD_BIT(i) ((uint32_t) 1U << (i))
+
 typedef struct Context_ {
-    const char             *wanted_if_name;
-    const char             *local_tun_ip;
-    const char             *remote_tun_ip;
-    const char             *local_tun_ip6;
-    const char             *remote_tun_ip6;
-    const char             *server_ip_or_name;
-    const char             *server_port;
-    const char             *ext_if_name;
-    const char             *wanted_ext_gw_ip;
+    const char *wanted_if_name;
+    const char *local_tun_ip;
+    const char *remote_tun_ip;
+    const char *server_ip_or_name;
+    const char *server_port;
+    const char *wanted_ext_gw_ip;
+    const char *(*substs)[2];
     const char             *key_file; // Path to key file
+    char                    local_tun_ip6[INET6_ADDRSTRLEN];
+    char                    remote_tun_ip6[INET6_ADDRSTRLEN];
+    char                    ext_if_name[64];
+    char                    ext_if_name6[64];
     char                    client_ip[NI_MAXHOST];
     char                    ext_gw_ip[64];
     char                    server_ip[64];
     char                    if_name[IFNAMSIZ];
     int                     is_server;
+    int                     wanted_ipv6;
+    int                     ipv6;
+    int                     ipv6_available;
+    int                     server_is_ipv6;
     int                     tun_fd;
     int                     udp_fd;
     int                     firewall_rules_set;
+    uint32_t                applied_gw;
+    uint32_t                applied_base;
+    uint32_t                applied_ipv6;
     int                     tun_mtu;
     int                     mtu_discovery; // Enable MTU discovery
     struct sockaddr_storage client_addr;
@@ -131,39 +143,136 @@ static void signal_handler(int sig)
     exit_signal_received = 1;
 }
 
-static int firewall_rules(Context *context, int set, int silent)
+static int apply_cmds(const char *substs[][2], Cmds cmds, uint32_t *applied)
 {
-    const char        *substs[][2] = { { "$LOCAL_TUN_IP6", context->local_tun_ip6 },
-                                       { "$REMOTE_TUN_IP6", context->remote_tun_ip6 },
-                                       { "$LOCAL_TUN_IP", context->local_tun_ip },
-                                       { "$REMOTE_TUN_IP", context->remote_tun_ip },
-                                       { "$EXT_IP", context->server_ip },
-                                       { "$EXT_PORT", context->server_port },
-                                       { "$EXT_IF_NAME", context->ext_if_name },
-                                       { "$EXT_GW_IP", context->ext_gw_ip },
-                                       { "$IF_NAME", context->if_name },
-                                       { NULL, NULL } };
-    const char *const *cmds;
-    size_t             i;
+    size_t i;
+    int    ret;
 
-    if (context->firewall_rules_set == set) {
+    if (cmds.set == NULL) {
         return 0;
     }
-    if ((cmds = (set ? firewall_rules_cmds(context->is_server).set
-                     : firewall_rules_cmds(context->is_server).unset)) == NULL) {
-        fprintf(stderr,
-                "Routing commands for that operating system have not been "
-                "added yet.\n");
-        return 0;
-    }
-    for (i = 0; cmds[i] != NULL; i++) {
-        if (shell_cmd(substs, cmds[i], silent) != 0) {
-            fprintf(stderr, "Unable to run [%s]: [%s]\n", cmds[i], strerror(errno));
+    for (i = 0; cmds.set[i] != NULL; i++) {
+        if (i >= MAX_CMDS) {
+            fprintf(stderr, "Too many routing commands\n");
             return -1;
         }
+        if ((ret = shell_cmd(substs, cmds.set[i], 0)) < 0) {
+            return -1;
+        }
+        if (ret == 0) {
+            *applied |= CMD_BIT(i);
+        }
     }
-    context->firewall_rules_set = set;
     return 0;
+}
+
+static int undo_cmds(const char *substs[][2], Cmds cmds, uint32_t *applied, int silent)
+{
+    size_t n      = 0;
+    int    failed = 0;
+
+    if (cmds.set == NULL || cmds.unset == NULL) {
+        *applied = 0;
+        return 0;
+    }
+    while (n < MAX_CMDS && cmds.set[n] != NULL) {
+        n++;
+    }
+    while (n-- > 0) {
+        if ((*applied & CMD_BIT(n)) == 0) {
+            continue;
+        }
+        if (cmds.unset[n] != NULL && shell_cmd(substs, cmds.unset[n], silent) < 0) {
+            failed = 1;
+            continue;
+        }
+        *applied &= ~CMD_BIT(n);
+    }
+    return failed ? -1 : 0;
+}
+
+static void cleanup_stale_rules(const Context *context)
+{
+    const Cmds tables[] = { firewall_ipv6_cmds(0, 0), firewall_ipv6_cmds(0, 1),
+                            firewall_rules_cmds(0), firewall_gw_cmds(0) };
+    uint32_t   all;
+    size_t     i;
+
+    for (i = 0; i < sizeof tables / sizeof tables[0]; i++) {
+        all = ~(uint32_t) 0;
+        (void) undo_cmds(context->substs, tables[i], &all, 1);
+    }
+}
+
+static int apply_ipv6_rules(Context *context)
+{
+    Cmds ipv6_cmds;
+
+    /* Never switch while IPv6 rules are in place, since that could briefly leak IPv6 */
+    if (context->applied_ipv6 == 0) {
+        context->ipv6 = context->wanted_ipv6 && context->ipv6_available;
+    }
+    ipv6_cmds = firewall_ipv6_cmds(context->is_server, context->ipv6);
+    if (apply_cmds(context->substs, ipv6_cmds, &context->applied_ipv6) == 0 &&
+        (!context->is_server || server_forwarding_setup(1, context->ext_if_name6) == 0)) {
+        return 0;
+    }
+    if (!context->ipv6 || (context->is_server && context->ext_if_name[0] == 0) ||
+        undo_cmds(context->substs, ipv6_cmds, &context->applied_ipv6, 0) != 0) {
+        return -1;
+    }
+    context->ipv6 = 0;
+    if (apply_cmds(context->substs, firewall_ipv6_cmds(context->is_server, 0),
+                   &context->applied_ipv6) != 0) {
+        return -1;
+    }
+    fprintf(stderr, "Unable to set up IPv6, continuing with IPv4 only\n");
+    return 0;
+}
+
+static int firewall_rules(Context *context, int set)
+{
+    const Cmds gw_cmds   = firewall_gw_cmds(context->is_server);
+    const Cmds base_cmds = firewall_rules_cmds(context->is_server);
+    int        failed    = 0;
+
+    if (set ? context->firewall_rules_set == 1
+            : (context->firewall_rules_set == 0 && context->applied_gw == 0 &&
+               context->applied_base == 0 && context->applied_ipv6 == 0)) {
+        return 0;
+    }
+    if (set) {
+        if (base_cmds.set == NULL) {
+            fprintf(stderr,
+                    "Routing commands for that operating system have not been "
+                    "added yet.\n");
+            return 0;
+        }
+        if ((!context->is_server || server_forwarding_setup(0, context->ext_if_name) == 0) &&
+            apply_cmds(context->substs, gw_cmds, &context->applied_gw) == 0 &&
+            apply_cmds(context->substs, base_cmds, &context->applied_base) == 0 &&
+            apply_ipv6_rules(context) == 0) {
+            context->firewall_rules_set = 1;
+            return 0;
+        }
+    }
+    failed |= undo_cmds(context->substs, firewall_ipv6_cmds(context->is_server, context->ipv6),
+                        &context->applied_ipv6, 0) != 0;
+    failed |= undo_cmds(context->substs, base_cmds, &context->applied_base, 0) != 0;
+    failed |= undo_cmds(context->substs, gw_cmds, &context->applied_gw, 0) != 0;
+    context->firewall_rules_set = 0;
+    return (set || failed) ? -1 : 0;
+}
+
+static int set_route_mark(int fd)
+{
+#if defined(SO_MARK) && !defined(NO_DEFAULT_ROUTES)
+    return setsockopt(fd, SOL_SOCKET, SO_MARK, (char *) (unsigned int[]) { 42069U },
+                      sizeof(unsigned int));
+#else
+    (void) fd;
+    return 0;
+#endif
 }
 
 static int udp_server_socket(const char *address, const char *port)
@@ -238,9 +347,10 @@ static int udp_client_socket(const char *address, const char *port)
         return -1;
     }
     if ((client_fd = socket(res->ai_family, SOCK_DGRAM, IPPROTO_UDP)) == -1 ||
+        set_route_mark(client_fd) != 0 ||
         connect(client_fd, (const struct sockaddr *) res->ai_addr, res->ai_addrlen) != 0) {
-        freeaddrinfo(res);
         err = errno;
+        freeaddrinfo(res);
         if (client_fd != -1) {
             (void) close(client_fd);
         }
@@ -265,19 +375,73 @@ static void client_disconnect(Context *context)
     context->client_addr_len = 0;
 }
 
+#if !defined(NO_DEFAULT_ROUTES) && !defined(__linux__)
+static int init_ext_gw(Context *context)
+{
+    int ep;
+
+    if (context->wanted_ext_gw_ip != NULL) {
+        if (strlen(context->wanted_ext_gw_ip) >= sizeof context->ext_gw_ip) {
+            fprintf(stderr, "Gateway IP is too long\n");
+            return -1;
+        }
+        snprintf(context->ext_gw_ip, sizeof context->ext_gw_ip, "%s", context->wanted_ext_gw_ip);
+        return 0;
+    }
+    ep = get_endpoint_gw_ip(context->server_ip, context->server_is_ipv6, NULL, context->ext_gw_ip,
+                            sizeof context->ext_gw_ip);
+    if (ep < 0) {
+        fprintf(stderr, "Unable to automatically determine the gateway IP\n");
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * Runs before each connection, while nothing uses the route to the server.
+ * Our own route would hide how the server is reached now, so it's removed before looking again.
+ * A failed removal almost always means the system already dropped it, after a network change.
+ */
+static int refresh_ext_gw(Context *context)
+{
+    const Cmds gw_cmds = firewall_gw_cmds(0);
+    char       ext_gw_ip[64];
+    int        ep;
+
+    if (context->wanted_ext_gw_ip != NULL) {
+        return 0;
+    }
+    if (undo_cmds(context->substs, gw_cmds, &context->applied_gw, 1) != 0) {
+        context->applied_gw = 0;
+    }
+    ep = get_endpoint_gw_ip(context->server_ip, context->server_is_ipv6, context->if_name,
+                            ext_gw_ip, sizeof ext_gw_ip);
+    if (ep == 2 && get_default_gw_ip(ext_gw_ip, sizeof ext_gw_ip, context->server_is_ipv6) != 0) {
+        /* No default router to switch to, so keep the one we had */
+        snprintf(ext_gw_ip, sizeof ext_gw_ip, "%s", context->ext_gw_ip);
+    }
+    if (ep < 0 || (ep == 2 && ext_gw_ip[0] == 0)) {
+        return -1;
+    }
+    if (strcmp(ext_gw_ip, context->ext_gw_ip) != 0) {
+        printf("Gateway changed from [%s] to [%s]\n", context->ext_gw_ip, ext_gw_ip);
+        snprintf(context->ext_gw_ip, sizeof context->ext_gw_ip, "%s", ext_gw_ip);
+    }
+    if (context->firewall_rules_set == 1 &&
+        apply_cmds(context->substs, gw_cmds, &context->applied_gw) != 0) {
+        return -1;
+    }
+    return 0;
+}
+#endif
+
 static int client_connect(Context *context)
 {
-    const char *ext_gw_ip = NULL;
-
     context->udp_buf.pos = 0;
     memset(context->udp_buf.data, 0, sizeof context->udp_buf.data);
-#ifndef NO_DEFAULT_ROUTES
-    if (context->wanted_ext_gw_ip == NULL && (ext_gw_ip = get_default_gw_ip()) != NULL &&
-        strcmp(ext_gw_ip, context->ext_gw_ip) != 0) {
-        printf("Gateway changed from [%s] to [%s]\n", context->ext_gw_ip, ext_gw_ip);
-        firewall_rules(context, 0, 0);
-        snprintf(context->ext_gw_ip, sizeof context->ext_gw_ip, "%s", ext_gw_ip);
-        firewall_rules(context, 1, 0);
+#if !defined(NO_DEFAULT_ROUTES) && !defined(__linux__)
+    if (refresh_ext_gw(context) != 0) {
+        return -1;
     }
 #endif
     context->udp_fd = udp_client_socket(context->server_ip, context->server_port);
@@ -287,7 +451,11 @@ static int client_connect(Context *context)
     }
     fcntl(context->udp_fd, F_SETFL, fcntl(context->udp_fd, F_GETFL, 0) | O_NONBLOCK);
 
-    firewall_rules(context, 1, 0);
+    if (firewall_rules(context, 1) != 0) {
+        (void) close(context->udp_fd);
+        context->udp_fd = -1;
+        return -1;
+    }
     context->fds[POLLFD_UDP] =
         (struct pollfd) { .fd = context->udp_fd, .events = POLLIN, .revents = 0 };
     puts("Connected");
@@ -295,6 +463,11 @@ static int client_connect(Context *context)
     // Perform MTU discovery if enabled
     if (context->mtu_discovery) {
         int discovered_mtu = discover_mtu(context);
+        // IPv6 needs an MTU of at least 1280.
+        // Below that, Linux removes the tunnel's IPv6 routes and IPv6 would go around the VPN.
+        if (context->ipv6 && discovered_mtu < MTU_MIN_IPV6 + HIAE_MACBYTES) {
+            discovered_mtu = MTU_MIN_IPV6 + HIAE_MACBYTES;
+        }
         if (discovered_mtu > 0 && discovered_mtu != context->tun_mtu) {
             context->tun_mtu  = discovered_mtu;
             int effective_mtu = get_effective_tun_mtu(context->tun_mtu, context->key_loaded);
@@ -331,11 +504,37 @@ static int client_reconnect(Context *context)
     for (i = 0; exit_signal_received == 0 && i < RECONNECT_ATTEMPTS; i++) {
         puts("Trying to reconnect");
         sleep(i > 3 ? 3 : i);
+        if (exit_signal_received != 0) {
+            return -2;
+        }
         if (client_connect(context) == 0) {
             return 0;
         }
     }
-    return -1;
+    return exit_signal_received != 0 ? -2 : -1;
+}
+
+static int valid_ip_packet(const unsigned char *data, size_t len, int allow_ipv6)
+{
+    if (len < 20) {
+        return 0;
+    }
+    switch (data[0] >> 4) {
+    case 4:
+        return 1;
+    case 6:
+        return allow_ipv6 && len >= 40;
+    default:
+        return 0;
+    }
+}
+
+static void tun_deliver(Context *context, const unsigned char *data, size_t len)
+{
+    if (valid_ip_packet(data, len, context->ipv6) &&
+        tun_write(context->tun_fd, data, len) != (ssize_t) len) {
+        perror("tun_write");
+    }
 }
 
 // Initialize reorder state
@@ -463,10 +662,7 @@ static int reorder_deliver_buffered(Context *context)
             break;
         }
 
-        // Deliver this packet
-        if (tun_write(context->tun_fd, pkt->data, pkt->len) != (ssize_t) pkt->len) {
-            perror("tun_write (buffered)");
-        }
+        tun_deliver(context, pkt->data, pkt->len);
 
         // Mark slot as unoccupied
         pkt->occupied = 0;
@@ -518,10 +714,7 @@ static int reorder_process_packet(Context *context, uint64_t random_value, uint6
         state->expected_counter++;
         state->highest_processed = counter;
 
-        // Write to TUN immediately
-        if (tun_write(context->tun_fd, data, len) != (ssize_t) len) {
-            perror("tun_write");
-        }
+        tun_deliver(context, data, len);
 
         // Try to deliver any buffered packets that are now in sequence
         reorder_deliver_buffered(context);
@@ -553,10 +746,7 @@ static int reorder_process_packet(Context *context, uint64_t random_value, uint6
         state->expected_counter   = counter + 1;
         state->highest_processed  = counter;
 
-        // Deliver this packet
-        if (tun_write(context->tun_fd, data, len) != (ssize_t) len) {
-            perror("tun_write");
-        }
+        tun_deliver(context, data, len);
 
         return 1;
     }
@@ -797,6 +987,9 @@ static int event_loop(Context *context)
     if (fds[POLLFD_TUN].revents & POLLIN) {
         len = tun_read(context->tun_fd, tun_buf.data, sizeof tun_buf.data);
         if (len <= 0) {
+            if (exit_signal_received != 0) {
+                return -2;
+            }
             perror("tun_read");
             return -1;
         }
@@ -804,6 +997,9 @@ static int event_loop(Context *context)
         // Check packet size before transmission
         if (check_packet_size((size_t) len, context->tun_mtu, context->key_loaded) != 0) {
             return 0; // Drop oversized packet
+        }
+        if (!valid_ip_packet(tun_buf.data, (size_t) len, context->ipv6)) {
+            return 0;
         }
 
         // Send TUN data over UDP with 128-bit header
@@ -1083,6 +1279,8 @@ static int event_loop(Context *context)
 
 static int doit(Context *context)
 {
+    int ret;
+
     context->udp_fd           = -1;
     context->client_connected = 0;
     memset(context->fds, 0, sizeof context->fds);
@@ -1105,17 +1303,20 @@ static int doit(Context *context)
             .events = POLLIN,
         };
     }
-    if (!context->is_server && client_reconnect(context) != 0) {
+    if (!context->is_server && (ret = client_reconnect(context)) != 0) {
+        if (ret == -2) {
+            return 0;
+        }
         fprintf(stderr, "Unable to connect to server: [%s]\n", strerror(errno));
         return -1;
     }
-    while (event_loop(context) == 0)
+    while ((ret = event_loop(context)) == 0)
         ;
 
     // Clean up reorder state
     reorder_cleanup(&context->reorder);
 
-    return 0;
+    return ret == -2 ? 0 : -1;
 }
 
 __attribute__((noreturn)) static void usage(void)
@@ -1127,11 +1328,12 @@ __attribute__((noreturn)) static void usage(void)
          "\n"
          "twice\t\"server\"\n\t<vpn server ip or name>|\"auto\"\n\t<vpn "
          "server port>|\"auto\"\n\t<tun interface>|\"auto\"\n\t<local tun "
-         "ip>|\"auto\"\n\t<remote tun ip>\"auto\"\n\t<external ip>|\"auto\""
+         "ip>|\"auto\"\n\t<remote tun ip>|\"auto\"\n\t<external ip>|\"auto\"\n\t\"noipv6\"|\"auto\""
          "\n\n"
          "twice\t\"client\"\n\t<vpn server ip or name>\n\t<vpn server "
          "port>|\"auto\"\n\t<tun interface>|\"auto\"\n\t<local tun "
-         "ip>|\"auto\"\n\t<remote tun ip>|\"auto\"\n\t<gateway ip>|\"auto\"\n\n"
+         "ip>|\"auto\"\n\t<remote tun ip>|\"auto\"\n\t<gateway ip>|\"auto\"\n\t\"noipv6\"|\"auto\""
+         "\n\n"
          "Options:\n"
          "\t-k, --key <file>\tPath to 256-bit key file for encryption\n"
          "\t-m, --mtu <mtu>\t\tSet TUN interface MTU (default: 1420)\n"
@@ -1150,14 +1352,27 @@ __attribute__((noreturn)) static void usage(void)
     exit(254);
 }
 
-static void get_tun6_addresses(Context *context)
+static int make_tun6_address(char out[INET6_ADDRSTRLEN], const char *ipv4)
 {
-    static char local_tun_ip6[40], remote_tun_ip6[40];
+    struct in_addr  in4;
+    struct in6_addr in6 = {
+        .s6_addr = { 0xfd, 0x54, 0x57, 0x49, 0x43, 0x45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
 
-    snprintf(local_tun_ip6, sizeof local_tun_ip6, "64:ff9b::%s", context->local_tun_ip);
-    snprintf(remote_tun_ip6, sizeof remote_tun_ip6, "64:ff9b::%s", context->remote_tun_ip);
-    context->local_tun_ip6  = local_tun_ip6;
-    context->remote_tun_ip6 = remote_tun_ip6;
+    if (inet_pton(AF_INET, ipv4, &in4) != 1) {
+        return -1;
+    }
+    memcpy(&in6.s6_addr[12], &in4, 4);
+    return inet_ntop(AF_INET6, &in6, out, INET6_ADDRSTRLEN) == NULL ? -1 : 0;
+}
+
+static int get_tun6_addresses(Context *context)
+{
+    if (make_tun6_address(context->local_tun_ip6, context->local_tun_ip) != 0 ||
+        make_tun6_address(context->remote_tun_ip6, context->remote_tun_ip) != 0) {
+        return -1;
+    }
+    return 0;
 }
 
 static int resolve_ip(char *ip, size_t sizeof_ip, const char *ip_or_name)
@@ -1186,9 +1401,9 @@ static int resolve_ip(char *ip, size_t sizeof_ip, const char *ip_or_name)
 
 int main(int argc, char *argv[])
 {
-    Context    *context;
-    const char *ext_gw_ip;
-    int         arg_start = 1;
+    Context *context;
+    int      arg_start = 1;
+    int      ret;
 
     if (argc < 2) {
         usage();
@@ -1295,7 +1510,8 @@ int main(int argc, char *argv[])
         }
     }
 
-    if (argc - arg_start < 1) {
+    if (argc - arg_start < 1 || argc - arg_start > 8 ||
+        (strcmp(argv[arg_start], "server") != 0 && strcmp(argv[arg_start], "client") != 0)) {
         usage();
     }
 
@@ -1322,22 +1538,45 @@ int main(int argc, char *argv[])
     context->wanted_ext_gw_ip = (argc <= arg_start + 6 || strcmp(argv[arg_start + 6], "auto") == 0)
                                     ? NULL
                                     : argv[arg_start + 6];
-    ext_gw_ip = context->wanted_ext_gw_ip ? context->wanted_ext_gw_ip : get_default_gw_ip();
-    snprintf(context->ext_gw_ip, sizeof context->ext_gw_ip, "%s",
-             ext_gw_ip == NULL ? "" : ext_gw_ip);
-    if (ext_gw_ip == NULL && !context->is_server) {
-        fprintf(stderr, "Unable to automatically determine the gateway IP\n");
+    context->wanted_ipv6      = 1;
+    if (argc > arg_start + 7) {
+        if (strcmp(argv[arg_start + 7], "noipv6") == 0) {
+            context->wanted_ipv6 = 0;
+        } else if (strcmp(argv[arg_start + 7], "auto") != 0) {
+            usage();
+        }
+    }
+    if (context->is_server) {
+        (void) get_default_ext_if_name(context->ext_if_name, sizeof context->ext_if_name, 0);
+        if (context->wanted_ipv6) {
+            (void) get_default_ext_if_name(context->ext_if_name6, sizeof context->ext_if_name6, 1);
+        }
+        if (context->ext_if_name[0] == 0 && context->ext_if_name6[0] == 0) {
+            fprintf(stderr, "Unable to automatically determine the external interface\n");
+            cleanup_context(context);
+            free(context);
+            return 1;
+        }
+        if (context->ext_if_name[0] == 0) {
+            fprintf(stderr, "No IPv4 default route found, continuing with IPv6 only\n");
+        }
+        if (context->wanted_ipv6 && context->ext_if_name6[0] == 0) {
+            fprintf(stderr, "No IPv6 default route found, continuing with IPv4 only\n");
+        }
+        context->ipv6_available = context->ext_if_name6[0] != 0;
+    } else {
+        /*
+         * Without a handshake, the client can't know whether the server forwards IPv6.
+         * So it always tunnels IPv6, and a server that can't forward it drops it.
+         */
+        context->ipv6_available = 1;
+    }
+    if (get_tun6_addresses(context) != 0) {
+        fprintf(stderr, "Invalid local or remote tunnel IPv4 address\n");
         cleanup_context(context);
         free(context);
         return 1;
     }
-    if ((context->ext_if_name = get_default_ext_if_name()) == NULL && context->is_server) {
-        fprintf(stderr, "Unable to automatically determine the external interface\n");
-        cleanup_context(context);
-        free(context);
-        return 1;
-    }
-    get_tun6_addresses(context);
 
     // Load encryption key if provided
     if (load_key(context) < 0) {
@@ -1374,40 +1613,70 @@ int main(int argc, char *argv[])
 #ifdef __OpenBSD__
     pledge("stdio proc exec dns inet pf error", NULL);
 #endif
-    context->firewall_rules_set = -1;
     if (context->server_ip_or_name != NULL &&
         resolve_ip(context->server_ip, sizeof context->server_ip, context->server_ip_or_name) !=
             0) {
-        firewall_rules(context, 0, 1);
         cleanup_context(context);
         free(context);
         return 1;
     }
-    if (context->is_server) {
-        if (firewall_rules(context, 1, 0) != 0) {
-            cleanup_context(context);
-            free(context);
-            return -1;
-        }
-#ifdef __OpenBSD__
-        printf("\nAdd the following rule to /etc/pf.conf:\npass out from %s nat-to egress\n\n",
-               context->remote_tun_ip);
-#endif
-    } else {
-        firewall_rules(context, 0, 1);
-    }
+    context->server_is_ipv6 = (strchr(context->server_ip, ':') != NULL);
+
+    const char *substs[][2] = { { "$LOCAL_TUN_IP6", context->local_tun_ip6 },
+                                { "$REMOTE_TUN_IP6", context->remote_tun_ip6 },
+                                { "$LOCAL_TUN_IP", context->local_tun_ip },
+                                { "$REMOTE_TUN_IP", context->remote_tun_ip },
+                                { "$EXT_IP_AF", context->server_is_ipv6 ? "-inet6" : "-inet" },
+                                { "$EXT_IP", context->server_ip },
+                                { "$EXT_PORT", context->server_port },
+                                { "$EXT_IF_NAME6", context->ext_if_name6 },
+                                { "$EXT_IF_NAME", context->ext_if_name },
+                                { "$EXT_GW_IP", context->ext_gw_ip },
+                                { "$IF_NAME", context->if_name },
+                                { NULL, NULL } };
+    context->substs         = substs;
+
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
-    if (doit(context) != 0) {
-        firewall_rules(context, 0, 0);
-        cleanup_context(context);
-        free(context);
-        return -1;
+    if (context->is_server) {
+        if (firewall_rules(context, 1) != 0) {
+            cleanup_context(context);
+            free(context);
+            return 1;
+        }
+#ifdef __OpenBSD__
+        if (context->ipv6) {
+            printf("\nAdd the following rules to /etc/pf.conf (adjusted to your policy):\n");
+            if (context->ext_if_name[0] != 0) {
+                printf("pass out from %s nat-to egress\n", context->remote_tun_ip);
+            }
+            printf("pass out on %s inet6 from %s/128 nat-to (%s:0)\n\n", context->ext_if_name6,
+                   context->remote_tun_ip6, context->ext_if_name6);
+        } else {
+            printf("\nAdd the following rule to /etc/pf.conf:\npass out from %s nat-to egress\n\n",
+                   context->remote_tun_ip);
+        }
+#endif
+    } else {
+        cleanup_stale_rules(context);
+#if !defined(__linux__) && !defined(NO_DEFAULT_ROUTES)
+        if (init_ext_gw(context) != 0) {
+            cleanup_context(context);
+            free(context);
+            return 1;
+        }
+#endif
     }
-    firewall_rules(context, 0, 0);
-    puts("Done.");
-
+    ret = doit(context);
+    if (firewall_rules(context, 0) != 0) {
+        ret = -1;
+    }
     cleanup_context(context);
     free(context);
+    if (ret != 0) {
+        return 1;
+    }
+    puts("Done.");
+
     return 0;
 }
