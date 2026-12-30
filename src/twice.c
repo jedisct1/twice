@@ -1,8 +1,6 @@
 #include "twice.h"
 #include "os.h"
-#include <sys/stat.h>
 
-// HiAE function declarations
 int HiAE_encrypt(const uint8_t *key, const uint8_t *nonce, const uint8_t *msg, uint8_t *ct,
                  size_t msg_len, const uint8_t *ad, size_t ad_len, uint8_t *tag);
 int HiAE_decrypt(const uint8_t *key, const uint8_t *nonce, uint8_t *msg, const uint8_t *ct,
@@ -23,7 +21,7 @@ typedef struct Context_ {
     const char *server_port;
     const char *wanted_ext_gw_ip;
     const char *(*substs)[2];
-    const char             *key_file; // Path to key file
+    const char             *key_file;
     char                    local_tun_ip6[INET6_ADDRSTRLEN];
     char                    remote_tun_ip6[INET6_ADDRSTRLEN];
     char                    ext_if_name[64];
@@ -44,34 +42,27 @@ typedef struct Context_ {
     uint32_t                applied_base;
     uint32_t                applied_ipv6;
     int                     tun_mtu;
-    int                     mtu_discovery; // Enable MTU discovery
+    int                     mtu_discovery;
     struct sockaddr_storage client_addr;
     socklen_t               client_addr_len;
     int                     client_connected;
     unsigned int            reconnect_attempts;
-    uint64_t                packet_random;      // Random value for packet header
-    uint64_t                packet_counter;     // Counter for packet header
-    uint8_t                 key[HIAE_KEYBYTES]; // Encryption key (all-zero if no key file)
-    int                     key_loaded;         // Whether encryption key has been loaded
-    ReorderState            reorder;            // Packet reordering state
-    struct timespec         last_reorder_check; // Last time we checked for timeouts
+    uint64_t                packet_session;
+    uint64_t                packet_counter;
+    uint8_t                 key[HIAE_KEYBYTES]; // all zero without a key file
+    int                     key_loaded;
+    ReplayWindow            replay;
+    time_t                  last_check;
+    time_t                  last_received;
     UdpBuf                  udp_buf;
     struct pollfd           fds[2];
 } Context;
 
 volatile sig_atomic_t exit_signal_received;
 
-// Forward declarations
-static void reorder_init(ReorderState *state);
-static void reorder_cleanup(ReorderState *state);
-static void reorder_check_timeouts(Context *context);
-static int  reorder_deliver_buffered(Context *context);
-static int  reorder_process_packet(Context *context, uint64_t random_value, uint64_t counter,
-                                   const unsigned char *data, size_t len);
-static int  discover_mtu(Context *context);
-static int  get_effective_tun_mtu(int base_mtu, int key_loaded);
+static int discover_mtu(Context *context);
+static int get_effective_tun_mtu(int base_mtu, int key_loaded);
 
-// Read secure random bytes from /dev/urandom
 static int get_random_bytes(void *buf, size_t len)
 {
     int fd = open("/dev/urandom", O_RDONLY);
@@ -93,14 +84,11 @@ static int get_random_bytes(void *buf, size_t len)
     return 0;
 }
 
-// Load encryption key from file
 static int load_key(Context *context)
 {
-    // Initialize with all-zero key for authentication-only mode
     memset(context->key, 0, HIAE_KEYBYTES);
 
     if (!context->key_file) {
-        // No key file specified - use all-zero key for MAC only
         printf("Running in authentication-only mode (no encryption)\n");
         return 0;
     }
@@ -111,10 +99,11 @@ static int load_key(Context *context)
         return -1;
     }
 
-    size_t n = fread(context->key, 1, HIAE_KEYBYTES, fp);
+    size_t n     = fread(context->key, 1, HIAE_KEYBYTES, fp);
+    int    extra = fgetc(fp);
     fclose(fp);
 
-    if (n != HIAE_KEYBYTES) {
+    if (n != HIAE_KEYBYTES || extra != EOF) {
         fprintf(stderr, "Key file must contain exactly %d bytes\n", HIAE_KEYBYTES);
         return -1;
     }
@@ -124,23 +113,19 @@ static int load_key(Context *context)
     return 0;
 }
 
-// Cleanup sensitive data before exit
 static void cleanup_context(Context *context)
 {
     if (context) {
-        // Clear sensitive key material
         if (context->key_loaded) {
             memset(context->key, 0, HIAE_KEYBYTES);
         }
-
-        // Cleanup reordering state
-        reorder_cleanup(&context->reorder);
     }
 }
 
 static void signal_handler(int sig)
 {
     signal(sig, SIG_DFL);
+    signal(SIGHUP, SIG_IGN); // closing the terminal must not stop the cleanup
     exit_signal_received = 1;
 }
 
@@ -156,6 +141,9 @@ static int apply_cmds(const char *substs[][2], Cmds cmds, uint32_t *applied)
         if (i >= MAX_CMDS) {
             fprintf(stderr, "Too many routing commands\n");
             return -1;
+        }
+        if ((*applied & CMD_BIT(i)) != 0) {
+            continue;
         }
         if ((ret = shell_cmd(substs, cmds.set[i], 0)) < 0) {
             return -1;
@@ -310,9 +298,8 @@ static int udp_server_socket(const char *address, const char *port)
         return -1;
     }
 
-    // Set larger socket buffers to handle burst traffic
-    int rcvbuf = 4 * 1024 * 1024; // 4MB receive buffer
-    int sndbuf = 4 * 1024 * 1024; // 4MB send buffer
+    int rcvbuf = 4 * 1024 * 1024;
+    int sndbuf = 4 * 1024 * 1024;
     setsockopt(server_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     setsockopt(server_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 #if defined(IPPROTO_IPV6) && defined(IPV6_V6ONLY)
@@ -335,7 +322,6 @@ static int udp_client_socket(const char *address, const char *port)
     int             client_fd;
     int             err;
 
-    printf("Connecting to UDP %s:%s...\n", address, port);
     memset(&hints, 0, sizeof hints);
     hints.ai_flags    = 0;
     hints.ai_family   = AF_UNSPEC;
@@ -359,9 +345,8 @@ static int udp_client_socket(const char *address, const char *port)
         return -1;
     }
 
-    // Set larger socket buffers to handle burst traffic
-    int rcvbuf = 4 * 1024 * 1024; // 4MB receive buffer
-    int sndbuf = 4 * 1024 * 1024; // 4MB send buffer
+    int rcvbuf = 4 * 1024 * 1024;
+    int sndbuf = 4 * 1024 * 1024;
     setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
@@ -455,6 +440,7 @@ static int client_connect(Context *context)
         return -1;
     }
 #endif
+    printf("Connecting to UDP %s:%s...\n", context->server_ip, context->server_port);
     context->udp_fd = udp_client_socket(context->server_ip, context->server_port);
     if (context->udp_fd == -1) {
         perror("UDP client connection failed");
@@ -471,7 +457,6 @@ static int client_connect(Context *context)
         (struct pollfd) { .fd = context->udp_fd, .events = POLLIN, .revents = 0 };
     puts("Connected");
 
-    // Perform MTU discovery if enabled
     if (context->mtu_discovery) {
         int discovered_mtu = discover_mtu(context);
         // IPv6 needs an MTU of at least 1280.
@@ -504,10 +489,6 @@ static int client_reconnect(Context *context)
         context->fds[POLLFD_UDP] = (struct pollfd) { .fd = -1, .events = 0 };
     }
 
-    // Reset reorder state on reconnect
-    reorder_cleanup(&context->reorder);
-    reorder_init(&context->reorder);
-
     if (context->is_server) {
         return 0;
     }
@@ -526,6 +507,26 @@ static int client_reconnect(Context *context)
         }
     }
     return exit_signal_received != 0 ? -2 : -1;
+}
+
+// The socket keeps its address, even after switching to another network
+static int client_moved(const Context *context)
+{
+    struct sockaddr_in6 addr, new_addr;
+    socklen_t           len   = sizeof addr;
+    int                 moved = 0;
+    int                 fd;
+
+    if (getsockname(context->udp_fd, (struct sockaddr *) &addr, &len) != 0 ||
+        (fd = udp_client_socket(context->server_ip, context->server_port)) == -1) {
+        return 0;
+    }
+    if (getsockname(fd, (struct sockaddr *) &new_addr, &len) == 0) {
+        new_addr.sin6_port = addr.sin6_port; // at the same place in IPv4 addresses
+        moved              = memcmp(&new_addr, &addr, len) != 0;
+    }
+    close(fd);
+    return moved;
 }
 
 static int valid_ip_packet(const unsigned char *data, size_t len, int allow_ipv6)
@@ -551,245 +552,72 @@ static void tun_deliver(Context *context, const unsigned char *data, size_t len)
     }
 }
 
-// Initialize reorder state
-static void reorder_init(ReorderState *state)
-{
-    state->expected_counter   = 1; // Start expecting counter 1 (first packet has ++counter = 1)
-    state->highest_processed  = 0;
-    state->random_value       = 0;
-    state->random_initialized = 0;
-    state->window_base        = 1;
-    state->packets_received   = 0;
-    state->packets_duplicated = 0;
-    state->packets_reordered  = 0;
-    state->packets_lost       = 0;
-
-    // Mark all buffer slots as unoccupied. A slot's data buffer is never read
-    // while it is unoccupied, so the megabytes of per-slot payload storage do
-    // not need to be cleared here.
-    for (int i = 0; i < REORDER_WINDOW_SIZE; i++) {
-        state->buffer[i].occupied = 0;
-    }
-}
-
-// Clean up reorder state
-static void reorder_cleanup(ReorderState *state)
-{
-    // Just mark all slots as unoccupied - no need to free since it's preallocated
-    for (int i = 0; i < REORDER_WINDOW_SIZE; i++) {
-        state->buffer[i].occupied = 0;
-    }
-}
-
-// Get current time in milliseconds
-static uint64_t get_time_ms(void)
+// New sessions have larger numbers, so that copies of old packets can be ignored.
+// They are odd for the server and even for the client, so that nobody accepts their own packets.
+static void start_session(Context *context)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t session =
+        ((uint64_t) ts.tv_sec * 1000000 + ts.tv_nsec / 1000) * 2 + context->is_server;
 
-// Check if we should process buffered packets due to timeout
-static void reorder_check_timeouts(Context *context)
-{
-    ReorderState *state       = &context->reorder;
-    uint64_t      now_ms      = get_time_ms();
-    uint64_t      min_counter = 0;
-    int           have_min    = 0;
-    int           have_old    = 0;
-
-    for (int i = 0; i < REORDER_WINDOW_SIZE; i++) {
-        BufferedPacket *pkt = &state->buffer[i];
-        if (!pkt->occupied) {
-            continue;
-        }
-        if (!have_min || pkt->counter < min_counter) {
-            min_counter = pkt->counter;
-            have_min    = 1;
-        }
-        uint64_t pkt_age_ms =
-            now_ms - (pkt->timestamp.tv_sec * 1000 + pkt->timestamp.tv_nsec / 1000000);
-        if (pkt_age_ms > REORDER_TIMEOUT_MS) {
-            have_old = 1;
-        }
-    }
-
-    // Once a buffered packet has waited past the timeout, stop waiting for the
-    // gap and resume from the lowest buffered counter. Skipping to the lowest
-    // counter (rather than to whichever timed-out slot is found first) keeps
-    // deliveries ordered and never strands a lower-numbered buffered packet.
-    if (have_old && have_min && min_counter > state->expected_counter) {
-        state->packets_lost += (min_counter - state->expected_counter);
-        state->expected_counter = min_counter;
-        state->window_base      = min_counter;
-        reorder_deliver_buffered(context);
+    if (session > context->packet_session) {
+        context->packet_session = session;
     }
 }
 
-// Buffer a packet for later delivery
-static int reorder_buffer_packet(ReorderState *state, uint64_t counter, const unsigned char *data,
-                                 size_t len)
+static int replay_check(Context *context, uint64_t session, uint64_t counter)
 {
-    int             slot = counter % REORDER_WINDOW_SIZE;
-    BufferedPacket *pkt  = &state->buffer[slot];
+    ReplayWindow  *window = &context->replay;
+    const uint64_t word   = counter / 64;
+    const uint64_t bit    = (uint64_t) 1 << (counter % 64);
 
-    // Check if slot is already occupied with same counter (duplicate)
-    if (pkt->occupied && pkt->counter == counter) {
-        state->packets_duplicated++;
+    if ((session & 1) == (context->packet_session & 1) || session < window->session) {
         return -1;
     }
-
-    // Check if slot is occupied by a different packet (collision)
-    if (pkt->occupied && pkt->counter != counter) {
-        // This shouldn't happen if window size is enforced correctly
-        fprintf(stderr, "Buffer slot collision: slot %d has counter %llu, trying to store %llu\n",
-                slot, (unsigned long long) pkt->counter, (unsigned long long) counter);
-        return -1; // Drop the packet rather than overwrite
+    if (session > window->session) {
+        // Packets sent before this one count as already received
+        memset(window->received, 0xff, sizeof window->received);
+        window->received[word % REPLAY_WORDS] = bit - 1;
+        window->session                       = session;
+        window->max_counter                   = counter;
     }
-
-    // Store packet in preallocated slot
-    pkt->occupied = 1;
-    pkt->counter  = counter;
-    pkt->len      = len;
-    memcpy(pkt->data, data, len);
-    clock_gettime(CLOCK_MONOTONIC, &pkt->timestamp);
-
-    state->packets_reordered++;
-
+    const uint64_t max_word = window->max_counter / 64;
+    if (word + REPLAY_WORDS <= max_word) {
+        return -1;
+    }
+    for (uint64_t i = max_word + 1; i <= word && i <= max_word + REPLAY_WORDS; i++) {
+        window->received[i % REPLAY_WORDS] = 0;
+    }
+    if ((window->received[word % REPLAY_WORDS] & bit) != 0) {
+        return -1;
+    }
+    window->received[word % REPLAY_WORDS] |= bit;
+    if (counter > window->max_counter) {
+        window->max_counter = counter;
+    }
     return 0;
 }
 
-// Try to deliver buffered packets that are now in sequence
-static int reorder_deliver_buffered(Context *context)
-{
-    ReorderState *state     = &context->reorder;
-    int           delivered = 0;
-
-    while (1) {
-        int             slot = state->expected_counter % REORDER_WINDOW_SIZE;
-        BufferedPacket *pkt  = &state->buffer[slot];
-
-        if (!pkt->occupied || pkt->counter != state->expected_counter) {
-            break;
-        }
-
-        tun_deliver(context, pkt->data, pkt->len);
-
-        // Mark slot as unoccupied
-        pkt->occupied = 0;
-
-        state->expected_counter++;
-        state->highest_processed = state->expected_counter - 1;
-        delivered++;
-    }
-
-    return delivered;
-}
-
-// Process a received packet through the reordering system
-// Returns: 1 if packet should be delivered immediately, 0 if buffered, -1 if dropped
-static int reorder_process_packet(Context *context, uint64_t random_value, uint64_t counter,
-                                  const unsigned char *data, size_t len)
-{
-    ReorderState *state = &context->reorder;
-
-    state->packets_received++;
-
-    // First packet - initialize random value
-    if (!state->random_initialized) {
-        state->random_value       = random_value;
-        state->random_initialized = 1;
-        state->expected_counter   = counter;
-        state->window_base        = counter;
-    }
-
-    // Check random value (detect peer restart)
-    if (random_value != state->random_value) {
-        fprintf(stderr, "Random value mismatch - peer restarted. Resetting reorder state.\n");
-        reorder_cleanup(state);
-        reorder_init(state);
-        state->random_value       = random_value;
-        state->random_initialized = 1;
-        state->expected_counter   = counter;
-        state->window_base        = counter;
-    }
-
-    // Check for duplicate
-    if (counter < state->expected_counter) {
-        state->packets_duplicated++;
-        return -1; // Drop duplicate/old packet
-    }
-
-    // Check if this is the expected packet
-    if (counter == state->expected_counter) {
-        state->expected_counter++;
-        state->highest_processed = counter;
-
-        tun_deliver(context, data, len);
-
-        // Try to deliver any buffered packets that are now in sequence
-        reorder_deliver_buffered(context);
-
-        // Update window base
-        state->window_base = state->expected_counter;
-
-        return 1; // Delivered
-    }
-
-    // Packet is in the future
-    if (counter >= state->expected_counter + REORDER_WINDOW_SIZE) {
-        // Too far ahead - we've likely lost many packets
-        state->packets_lost += (counter - state->expected_counter);
-
-        // Advance window
-        state->expected_counter = counter;
-        state->window_base      = counter;
-
-        // Clear old buffer entries
-        reorder_cleanup(state);
-        reorder_init(state);
-        state->random_value       = random_value;
-        state->random_initialized = 1;
-        state->expected_counter   = counter + 1;
-        state->highest_processed  = counter;
-
-        tun_deliver(context, data, len);
-
-        return 1;
-    }
-
-    // Packet is within window but out of order - buffer it
-    reorder_buffer_packet(state, counter, data, len);
-
-    return 0; // Buffered
-}
-
-// Get effective TUN MTU accounting for authentication tag overhead
 static int get_effective_tun_mtu(int base_mtu, int key_loaded)
 {
-    (void) key_loaded; // No longer used - always account for auth tag
-    // Always account for authentication tag (used even without encryption)
+    (void) key_loaded;
     return base_mtu - HIAE_MACBYTES;
 }
 
-// Check if packet size would cause fragmentation after UDP encapsulation
 static int check_packet_size(size_t packet_len, int tun_mtu, int key_loaded)
 {
-    (void) key_loaded; // No longer used - always account for auth tag
-    // UDP encapsulation adds: 2 bytes length + 16 bytes header + UDP header (8) + IP header (20) =
-    // 46 bytes minimum. Always add 16 bytes for authentication tag. Add some safety margin
-    // for IPv6 or other headers
-    size_t overhead      = 46 + HIAE_MACBYTES;
+    (void) key_loaded;
+    size_t overhead      = 46 + HIAE_MACBYTES; // IP, UDP, packet header and tag
     size_t max_safe_size = tun_mtu + overhead;
 
     if (packet_len > max_safe_size) {
         fprintf(stderr, "Dropping oversized packet (%zu bytes)\n", packet_len);
-        return -1; // Drop packet
+        return -1;
     }
-    return 0; // Packet size OK
+    return 0;
 }
 
-// Send an MTU probe packet of specified size
 static int send_mtu_probe(Context *context, int probe_size)
 {
     unsigned char probe_data[MAX_PACKET_LEN];
@@ -797,19 +625,15 @@ static int send_mtu_probe(Context *context, int probe_size)
     unsigned char auth_tag[HIAE_MACBYTES];
     PacketHeader  probe_header;
 
-    // Set magic values to identify as MTU probe
-    probe_header.random_value = endian_swap64(MTU_PROBE_MAGIC);
-    probe_header.counter      = endian_swap64(MTU_PROBE_MAGIC);
+    probe_header.session = endian_swap64(MTU_PROBE_MAGIC);
+    probe_header.counter = endian_swap64((uint64_t) probe_size); // different nonce for each size
 
-    // Fill probe data with pattern
     memset(probe_data, 0xAA, probe_size);
 
-    // Process data based on encryption mode
     void  *data_to_send = probe_data;
     size_t data_len     = probe_size;
 
     if (context->key_loaded) {
-        // Full encryption with authentication
         if (HiAE_encrypt(context->key, (uint8_t *) &probe_header, probe_data, encrypted_data,
                          probe_size, NULL, 0, auth_tag) != 0) {
             fprintf(stderr, "MTU probe encryption failed\n");
@@ -817,7 +641,6 @@ static int send_mtu_probe(Context *context, int probe_size)
         }
         data_to_send = encrypted_data;
     } else {
-        // Authentication only (no encryption) with all-zero key
         if (HiAE_mac(context->key, (uint8_t *) &probe_header, probe_data, probe_size, auth_tag) !=
             0) {
             fprintf(stderr, "MTU probe MAC generation failed\n");
@@ -825,7 +648,6 @@ static int send_mtu_probe(Context *context, int probe_size)
         }
     }
 
-    // Always send header, data, and tag (just like normal packets)
     struct iovec iov[3] = { { .iov_base = &probe_header, .iov_len = sizeof(PacketHeader) },
                             { .iov_base = data_to_send, .iov_len = data_len },
                             { .iov_base = auth_tag, .iov_len = HIAE_MACBYTES } };
@@ -837,7 +659,6 @@ static int send_mtu_probe(Context *context, int probe_size)
     return 0;
 }
 
-// Wait for MTU probe response
 static int recv_mtu_probe(Context *context, int expected_size, int timeout_ms)
 {
     struct pollfd pfd = { .fd = context->udp_fd, .events = POLLIN };
@@ -845,58 +666,49 @@ static int recv_mtu_probe(Context *context, int expected_size, int timeout_ms)
 
     int ret = poll(&pfd, 1, timeout_ms);
     if (ret <= 0) {
-        return 0; // Timeout or error
+        return 0;
     }
 
     ssize_t recvlen = recv(context->udp_fd, packet_buf, sizeof(packet_buf), 0);
     if (recvlen < (ssize_t) (sizeof(PacketHeader) + HIAE_MACBYTES)) {
-        return 0; // Too small to be a valid authenticated packet
+        return 0;
     }
 
     PacketHeader header;
     memcpy(&header, packet_buf, sizeof(PacketHeader));
 
-    // Check if this is an MTU probe response
-    if (endian_swap64(header.random_value) == MTU_PROBE_MAGIC &&
-        endian_swap64(header.counter) == MTU_PROBE_MAGIC) {
-        // Calculate data length (excluding header and auth tag)
+    if (endian_swap64(header.session) == MTU_PROBE_MAGIC) {
         size_t data_len = recvlen - sizeof(PacketHeader) - HIAE_MACBYTES;
 
-        // Verify the authentication tag
         unsigned char *data_ptr = packet_buf + sizeof(PacketHeader);
         unsigned char *tag_ptr  = packet_buf + sizeof(PacketHeader) + data_len;
         unsigned char  decrypted_data[MAX_PACKET_LEN];
 
         if (context->key_loaded) {
-            // Full decryption with authentication verification
             if (HiAE_decrypt(context->key, (uint8_t *) &header, decrypted_data, data_ptr, data_len,
                              NULL, 0, tag_ptr) != 0) {
-                return 0; // Authentication failed
+                return 0;
             }
         } else {
-            // Verify MAC only (no decryption)
             unsigned char computed_tag[HIAE_MACBYTES];
             if (HiAE_mac(context->key, (uint8_t *) &header, data_ptr, data_len, computed_tag) !=
                 0) {
-                return 0; // MAC computation failed
+                return 0;
             }
-            // Compare tags
             if (memcmp(tag_ptr, computed_tag, HIAE_MACBYTES) != 0) {
-                return 0; // Authentication failed
+                return 0;
             }
         }
 
-        // Check if data length matches expected size
         if (data_len == (size_t) expected_size) {
             context->reconnect_attempts = 0;
-            return 1; // Success
+            return 1;
         }
     }
 
     return 0;
 }
 
-// Test if a specific MTU size works
 static int test_mtu_size(Context *context, int test_size)
 {
     for (int retry = 0; retry < MTU_PROBE_RETRIES; retry++) {
@@ -905,18 +717,22 @@ static int test_mtu_size(Context *context, int test_size)
         }
 
         if (recv_mtu_probe(context, test_size, MTU_PROBE_TIMEOUT_MS)) {
-            return 1; // Size works
+            return 1;
         }
     }
 
-    return 0; // Size doesn't work
+    return 0;
 }
 
-// Perform MTU discovery using binary search
 static int discover_mtu(Context *context)
 {
     if (context->is_server) {
-        return DEFAULT_MTU; // Server doesn't initiate MTU discovery
+        return DEFAULT_MTU;
+    }
+
+    if (socket_dont_fragment(context->udp_fd, 1) != 0) {
+        fprintf(stderr, "MTU discovery isn't supported on this system\n");
+        return context->tun_mtu;
     }
 
     printf("Starting MTU discovery...\n");
@@ -925,16 +741,12 @@ static int discover_mtu(Context *context)
     int max_mtu  = MTU_MAX;
     int best_mtu = MTU_MIN;
 
-    // Binary search for optimal MTU
     while (min_mtu <= max_mtu) {
         int test_mtu = (min_mtu + max_mtu) / 2;
 
         printf("Testing MTU %d... ", test_mtu);
         fflush(stdout);
 
-        // Calculate probe data size: test_mtu minus all overheads
-        // MTU_OVERHEAD (46) = UDP(8) + IP(20) + packet header(16) + 2 bytes for length
-        // Also subtract HIAE_MACBYTES (16) since auth tag is always added
         int probe_data_size = test_mtu - MTU_OVERHEAD - HIAE_MACBYTES;
 
         if (probe_data_size > 0 && test_mtu_size(context, probe_data_size)) {
@@ -947,12 +759,10 @@ static int discover_mtu(Context *context)
         }
     }
 
-    // Calculate TUN MTU from best discovered MTU
-    // best_mtu includes: UDP + IP + packet header + auth tag
-    // TUN MTU = best_mtu - MTU_OVERHEAD - HIAE_MACBYTES
+    (void) socket_dont_fragment(context->udp_fd, 0);
+
     int tun_mtu = best_mtu - MTU_OVERHEAD - HIAE_MACBYTES;
 
-    // Ensure it's at least the minimum
     if (tun_mtu < MTU_MIN) {
         tun_mtu = MTU_MIN;
     }
@@ -973,21 +783,25 @@ static int event_loop(Context *context)
         return -2;
     }
 
-    // Check for timeout on buffered packets periodically
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    uint64_t ms_since_check = (now.tv_sec - context->last_reorder_check.tv_sec) * 1000 +
-                              (now.tv_nsec - context->last_reorder_check.tv_nsec) / 1000000;
-    if (ms_since_check >= REORDER_CHECK_INTERVAL_MS) {
-        reorder_check_timeouts(context);
-        context->last_reorder_check = now;
+    if (!context->is_server && now.tv_sec != context->last_check) {
+        context->last_check = now.tv_sec;
+        if (client_moved(context)) {
+            puts("The network has changed");
+            return client_reconnect(context);
+        }
+        // Another client may have taken our place, or our clock may have been wrong
+        if (now.tv_sec - context->last_received >= NEW_SESSION_AFTER) {
+            context->last_received = now.tv_sec;
+            start_session(context);
+        }
     }
 
-    if ((found_fds = poll(fds, POLLFD_COUNT, REORDER_CHECK_INTERVAL_MS)) == -1) {
+    if ((found_fds = poll(fds, POLLFD_COUNT, 1000)) == -1) {
         return errno == EINTR ? 0 : -1;
     }
 
-    // Handle TUN interface events
     if ((fds[POLLFD_TUN].revents & POLLERR) || (fds[POLLFD_TUN].revents & POLLHUP)) {
         puts("HUP (tun)");
         return -1;
@@ -1002,35 +816,21 @@ static int event_loop(Context *context)
             return -1;
         }
 
-        // Check packet size before transmission
         if (check_packet_size((size_t) len, context->tun_mtu, context->key_loaded) != 0) {
-            return 0; // Drop oversized packet
+            return 0;
         }
         if (!valid_ip_packet(tun_buf.data, (size_t) len, context->ipv6)) {
             return 0;
         }
 
-        // Send TUN data over UDP with 128-bit header
+        tun_buf.header.session = endian_swap64(context->packet_session);
+        tun_buf.header.counter = endian_swap64(++context->packet_counter);
         if (context->is_server && context->client_connected) {
-            // Check for counter wrap and increment random value
-            if (context->packet_counter == UINT64_MAX) {
-                context->packet_random++;
-                context->packet_counter = 0;
-            } else {
-                context->packet_counter++;
-            }
-
-            // Set up packet header with random value and counter
-            tun_buf.header.random_value = endian_swap64(context->packet_random);
-            tun_buf.header.counter      = endian_swap64(context->packet_counter);
-
-            // Process data based on encryption mode
             unsigned char encrypted_data[MAX_PACKET_LEN];
             void         *data_to_send = tun_buf.data;
             size_t        data_len     = (size_t) len;
 
             if (context->key_loaded) {
-                // Full encryption with authentication
                 if (HiAE_encrypt(context->key, (uint8_t *) &tun_buf.header, tun_buf.data,
                                  encrypted_data, len, NULL, 0, tun_buf.tag) != 0) {
                     fprintf(stderr, "Encryption failed\n");
@@ -1038,7 +838,6 @@ static int event_loop(Context *context)
                 }
                 data_to_send = encrypted_data;
             } else {
-                // Authentication only (no encryption) with all-zero key
                 if (HiAE_mac(context->key, (uint8_t *) &tun_buf.header, tun_buf.data, len,
                              tun_buf.tag) != 0) {
                     fprintf(stderr, "MAC generation failed\n");
@@ -1046,7 +845,6 @@ static int event_loop(Context *context)
                 }
             }
 
-            // Always send header, data, and tag
             struct iovec iov[3] = { { .iov_base = &tun_buf.header,
                                       .iov_len  = sizeof(PacketHeader) },
                                     { .iov_base = data_to_send, .iov_len = data_len },
@@ -1067,25 +865,11 @@ static int event_loop(Context *context)
                 }
             }
         } else if (!context->is_server && context->udp_fd != -1) {
-            // Check for counter wrap and increment random value
-            if (context->packet_counter == UINT64_MAX) {
-                context->packet_random++;
-                context->packet_counter = 0;
-            } else {
-                context->packet_counter++;
-            }
-
-            // Set up packet header with random value and counter
-            tun_buf.header.random_value = endian_swap64(context->packet_random);
-            tun_buf.header.counter      = endian_swap64(context->packet_counter);
-
-            // Process data based on encryption mode
             unsigned char encrypted_data[MAX_PACKET_LEN];
             void         *data_to_send = tun_buf.data;
             size_t        data_len     = (size_t) len;
 
             if (context->key_loaded) {
-                // Full encryption with authentication
                 if (HiAE_encrypt(context->key, (uint8_t *) &tun_buf.header, tun_buf.data,
                                  encrypted_data, len, NULL, 0, tun_buf.tag) != 0) {
                     fprintf(stderr, "Encryption failed\n");
@@ -1093,7 +877,6 @@ static int event_loop(Context *context)
                 }
                 data_to_send = encrypted_data;
             } else {
-                // Authentication only (no encryption) with all-zero key
                 if (HiAE_mac(context->key, (uint8_t *) &tun_buf.header, tun_buf.data, len,
                              tun_buf.tag) != 0) {
                     fprintf(stderr, "MAC generation failed\n");
@@ -1101,7 +884,6 @@ static int event_loop(Context *context)
                 }
             }
 
-            // Always send header, data, and tag
             struct iovec iov[3] = { { .iov_base = &tun_buf.header,
                                       .iov_len  = sizeof(PacketHeader) },
                                     { .iov_base = data_to_send, .iov_len = data_len },
@@ -1116,10 +898,8 @@ static int event_loop(Context *context)
         }
     }
 
-    // Handle UDP socket events
     if ((fds[POLLFD_UDP].revents & POLLERR) || (fds[POLLFD_UDP].revents & POLLHUP)) {
-        // Only the client reconnects; the server keeps its listening socket and
-        // drains the error through recvfrom below.
+        // The server keeps its socket, and recvfrom() below reads the error
         if (!context->is_server) {
             puts("UDP socket error");
             return client_reconnect(context);
@@ -1127,7 +907,6 @@ static int event_loop(Context *context)
     }
     if (fds[POLLFD_UDP].revents & (POLLIN | POLLERR | POLLHUP)) {
         if (context->is_server) {
-            // Server: receive from any client and track the latest one
             struct sockaddr_storage from_addr;
             socklen_t               from_addr_len = sizeof(from_addr);
             unsigned char packet_buf[sizeof(PacketHeader) + MAX_PACKET_LEN + HIAE_MACBYTES];
@@ -1141,25 +920,12 @@ static int event_loop(Context *context)
                 return 0;
             }
 
-            // Extract header
             PacketHeader header;
             memcpy(&header, packet_buf, sizeof(PacketHeader));
 
-            // Extract header values for MTU probe check
-            uint64_t recv_random  = endian_swap64(header.random_value);
+            uint64_t recv_session = endian_swap64(header.session);
             uint64_t recv_counter = endian_swap64(header.counter);
 
-            // Check if this is an MTU probe packet (not encrypted)
-            if (recv_random == MTU_PROBE_MAGIC && recv_counter == MTU_PROBE_MAGIC) {
-                // Echo the probe packet back to the client
-                if (sendto(context->udp_fd, packet_buf, recvlen, 0, (struct sockaddr *) &from_addr,
-                           from_addr_len) < 0) {
-                    perror("Failed to echo MTU probe");
-                }
-                return 0; // Don't process probe packets as normal data
-            }
-
-            // Calculate data and tag positions (tag is always present)
             if (recvlen < (ssize_t) (sizeof(PacketHeader) + HIAE_MACBYTES)) {
                 fprintf(stderr, "Packet too small (missing authentication tag)\n");
                 return 0;
@@ -1172,7 +938,6 @@ static int event_loop(Context *context)
             unsigned char *final_data = encrypted_data;
 
             if (context->key_loaded) {
-                // Decrypt and verify with encryption key
                 if (HiAE_decrypt(context->key, (uint8_t *) &header, decrypted_data, encrypted_data,
                                  data_len, NULL, 0, tag) != 0) {
                     fprintf(stderr, "Decryption or authentication failed\n");
@@ -1180,25 +945,38 @@ static int event_loop(Context *context)
                 }
                 final_data = decrypted_data;
             } else {
-                // Verify MAC only (no decryption) with all-zero key
                 unsigned char expected_tag[HIAE_MACBYTES];
                 if (HiAE_mac(context->key, (uint8_t *) &header, encrypted_data, data_len,
                              expected_tag) != 0) {
                     fprintf(stderr, "MAC verification failed\n");
                     return 0;
                 }
-                // Compare tags
                 if (memcmp(tag, expected_tag, HIAE_MACBYTES) != 0) {
                     fprintf(stderr, "Authentication tag mismatch - packet rejected\n");
                     return 0;
                 }
-                // Data is not encrypted, use as-is
                 final_data = encrypted_data;
             }
 
-            // Update client address only after successful authentication
-            memcpy(&context->client_addr, &from_addr, from_addr_len);
-            context->client_addr_len = from_addr_len;
+            if (recv_session == MTU_PROBE_MAGIC) {
+                (void) socket_dont_fragment(context->udp_fd, 1);
+                if (sendto(context->udp_fd, packet_buf, recvlen, 0, (struct sockaddr *) &from_addr,
+                           from_addr_len) < 0) {
+                    perror("Failed to echo MTU probe");
+                }
+                (void) socket_dont_fragment(context->udp_fd, 0);
+                return 0;
+            }
+
+            if (replay_check(context, recv_session, recv_counter) != 0) {
+                return 0;
+            }
+
+            // A late packet can come from an address that the client doesn't use any more
+            if (recv_counter == context->replay.max_counter) {
+                memcpy(&context->client_addr, &from_addr, from_addr_len);
+                context->client_addr_len = from_addr_len;
+            }
             if (!context->client_connected) {
                 char client_ip[NI_MAXHOST];
                 getnameinfo((const struct sockaddr *) &from_addr, from_addr_len, client_ip,
@@ -1213,10 +991,8 @@ static int event_loop(Context *context)
                 return 0;
             }
 
-            // Process packet through reordering system
-            reorder_process_packet(context, recv_random, recv_counter, final_data, data_len);
+            tun_deliver(context, final_data, data_len);
         } else {
-            // Client: receive from server
             unsigned char packet_buf[sizeof(PacketHeader) + MAX_PACKET_LEN + HIAE_MACBYTES];
 
             ssize_t recvlen = recv(context->udp_fd, packet_buf, sizeof(packet_buf), 0);
@@ -1228,18 +1004,15 @@ static int event_loop(Context *context)
                 return 0;
             }
 
-            // Extract header
             PacketHeader header;
             memcpy(&header, packet_buf, sizeof(PacketHeader));
 
-            // Extract header values
-            uint64_t recv_random  = endian_swap64(header.random_value);
+            uint64_t recv_session = endian_swap64(header.session);
             uint64_t recv_counter = endian_swap64(header.counter);
 
-            // Calculate data and tag positions (tag is always present)
             if (recvlen < (ssize_t) (sizeof(PacketHeader) + HIAE_MACBYTES)) {
                 fprintf(stderr, "Packet too small (missing authentication tag)\n");
-                return client_reconnect(context);
+                return 0;
             }
 
             unsigned char *encrypted_data = packet_buf + sizeof(PacketHeader);
@@ -1249,39 +1022,38 @@ static int event_loop(Context *context)
             unsigned char *final_data = encrypted_data;
 
             if (context->key_loaded) {
-                // Decrypt and verify with encryption key
                 if (HiAE_decrypt(context->key, (uint8_t *) &header, decrypted_data, encrypted_data,
                                  data_len, NULL, 0, tag) != 0) {
                     fprintf(stderr, "Decryption or authentication failed\n");
-                    return client_reconnect(context);
+                    return 0;
                 }
                 final_data = decrypted_data;
             } else {
-                // Verify MAC only (no decryption) with all-zero key
                 unsigned char expected_tag[HIAE_MACBYTES];
                 if (HiAE_mac(context->key, (uint8_t *) &header, encrypted_data, data_len,
                              expected_tag) != 0) {
                     fprintf(stderr, "MAC verification failed\n");
-                    return client_reconnect(context);
+                    return 0;
                 }
-                // Compare tags
                 if (memcmp(tag, expected_tag, HIAE_MACBYTES) != 0) {
                     fprintf(stderr, "Authentication tag mismatch - packet rejected\n");
-                    return client_reconnect(context);
+                    return 0;
                 }
-                // Data is not encrypted, use as-is
                 final_data = encrypted_data;
             }
 
             if (data_len > MAX_PACKET_LEN) {
                 fprintf(stderr, "Invalid packet size received\n");
-                return client_reconnect(context);
+                return 0;
             }
 
+            if (replay_check(context, recv_session, recv_counter) != 0) {
+                return 0;
+            }
             context->reconnect_attempts = 0;
+            context->last_received      = now.tv_sec;
 
-            // Process packet through reordering system
-            reorder_process_packet(context, recv_random, recv_counter, final_data, data_len);
+            tun_deliver(context, final_data, data_len);
         }
     }
     return 0;
@@ -1296,10 +1068,6 @@ static int doit(Context *context)
     memset(context->fds, 0, sizeof context->fds);
     context->fds[POLLFD_TUN] =
         (struct pollfd) { .fd = context->tun_fd, .events = POLLIN, .revents = 0 };
-
-    // Initialize reorder state
-    reorder_init(&context->reorder);
-    clock_gettime(CLOCK_MONOTONIC, &context->last_reorder_check);
 
     if (context->is_server) {
         if ((context->udp_fd =
@@ -1323,9 +1091,6 @@ static int doit(Context *context)
     }
     while ((ret = event_loop(context)) == 0)
         ;
-
-    // Clean up reorder state
-    reorder_cleanup(&context->reorder);
 
     return ret == -2 ? 0 : -1;
 }
@@ -1436,50 +1201,36 @@ int main(int argc, char *argv[])
     int         i         = 1;
     int         ret;
 
+    signal(SIGPIPE, SIG_IGN); // losing the reader of the messages must not stop the VPN
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     if (argc < 2) {
         usage();
     }
 
-    // Handle key generation command
     if (strcmp(argv[1], "genkey") == 0 || strcmp(argv[1], "generate-key") == 0) {
         const char *keyfile = (argc > 2) ? argv[2] : "vpn.key";
 
-        // Check if file already exists
-        if (access(keyfile, F_OK) == 0) {
-            fprintf(stderr, "Error: Key file '%s' already exists\n", keyfile);
-            fprintf(stderr, "Please specify a different filename or remove the existing file\n");
-            return 1;
-        }
-
-        // Generate 32 random bytes
         uint8_t keybuf[HIAE_KEYBYTES];
         if (get_random_bytes(keybuf, HIAE_KEYBYTES) < 0) {
             fprintf(stderr, "Error: Failed to generate random key\n");
             return 1;
         }
 
-        // Write to file
-        FILE *fp = fopen(keyfile, "wb");
-        if (!fp) {
-            fprintf(stderr, "Error: Failed to create key file '%s'\n", keyfile);
+        int fd = open(keyfile, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd == -1) {
+            fprintf(stderr, "Error: Failed to create key file '%s': %s\n", keyfile,
+                    strerror(errno));
             return 1;
         }
 
-        if (fwrite(keybuf, 1, HIAE_KEYBYTES, fp) != HIAE_KEYBYTES) {
+        ssize_t len = safe_write(fd, keybuf, HIAE_KEYBYTES, TIMEOUT);
+        if (close(fd) != 0 || len != HIAE_KEYBYTES) {
             fprintf(stderr, "Error: Failed to write key file\n");
-            fclose(fp);
             unlink(keyfile);
             return 1;
         }
 
-        fclose(fp);
-
-        // Set restrictive permissions (owner read/write only)
-        if (chmod(keyfile, 0600) != 0) {
-            fprintf(stderr, "Warning: Failed to set restrictive permissions on key file\n");
-        }
-
-        // Clear key from memory
         memset(keybuf, 0, HIAE_KEYBYTES);
 
         printf("Successfully generated 256-bit key file: %s\n\n", keyfile);
@@ -1491,17 +1242,13 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    // Allocate Context on heap to avoid stack overflow
     context = calloc(1, sizeof(Context));
     if (context == NULL) {
         perror("malloc");
         return 1;
     }
-    context->tun_mtu       = TUN_MTU; // Set default MTU
-    context->mtu_discovery = 0;       // MTU discovery disabled by default
-
-    // Initialize packet counter
-    context->packet_counter = 0;
+    context->tun_mtu       = TUN_MTU;
+    context->mtu_discovery = 0;
 
     while (i < argc) {
         if (!end_opts && argv[i][0] == '-' && argv[i][1] != '\0') {
@@ -1628,20 +1375,23 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    // Load encryption key if provided
     if (load_key(context) < 0) {
         cleanup_context(context);
         free(context);
         return 1;
     }
 
-    // Initialize random value for packet header using /dev/urandom
-    if (get_random_bytes(&context->packet_random, sizeof(context->packet_random)) < 0) {
+    start_session(context);
+
+    // Random, so that nonces are never used twice, even if the clock goes back
+    if (get_random_bytes(&context->packet_counter, sizeof(context->packet_counter)) < 0) {
         perror("Failed to read from /dev/urandom");
         cleanup_context(context);
         free(context);
         return 1;
     }
+
+    context->packet_counter /= 2; // never wraps around
 
     context->tun_fd = tun_create(context->if_name, context->wanted_if_name);
     if (context->tun_fd == -1) {
@@ -1662,7 +1412,6 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    // Adjust MTU for encryption overhead
     int effective_mtu = get_effective_tun_mtu(context->tun_mtu, context->key_loaded);
     printf("MTU: %d bytes (effective: %d bytes, with authentication)\n", context->tun_mtu,
            effective_mtu);
@@ -1671,7 +1420,7 @@ int main(int argc, char *argv[])
         perror("mtu");
     }
 #ifdef __OpenBSD__
-    pledge("stdio proc exec dns inet pf error", NULL);
+    pledge("stdio proc exec dns inet pf wroute error", NULL);
 #endif
     if (context->server_ip_or_name != NULL &&
         resolve_ip(context->server_ip, sizeof context->server_ip, context->server_ip_or_name) !=
@@ -1698,6 +1447,11 @@ int main(int argc, char *argv[])
 
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
+    struct sigaction sighup;
+    (void) sigaction(SIGHUP, NULL, &sighup);
+    if (sighup.sa_handler != SIG_IGN) { // nohup ignores it
+        signal(SIGHUP, signal_handler);
+    }
     if (context->is_server) {
         if (firewall_rules(context, 1) != 0) {
             cleanup_context(context);

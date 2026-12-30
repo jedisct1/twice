@@ -1,6 +1,10 @@
 #ifndef TWICE_H
 #define TWICE_H 1
 
+#ifdef __APPLE__
+#define __APPLE_USE_RFC_3542 // for IPV6_DONTFRAG
+#endif
+
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -37,10 +41,9 @@
 
 #define VERSION_STRING "0.2.0"
 
-// HiAE constants
-#define HIAE_KEYBYTES 32   // 256-bit key
-#define HIAE_NONCEBYTES 16 // 128-bit nonce (using our packet header)
-#define HIAE_MACBYTES 16   // 128-bit authentication tag
+#define HIAE_KEYBYTES 32
+#define HIAE_NONCEBYTES 16
+#define HIAE_MACBYTES 16
 
 #ifdef __NetBSD__
 #define DEFAULT_MTU 1420
@@ -56,19 +59,16 @@
 #define DEFAULT_SERVER_IP "192.168.193.254"
 #define DEFAULT_PORT "41194"
 
-// MTU Discovery parameters
-#define MTU_PROBE_MAGIC 0xFFFFFFFFFFFFFFFFULL // Magic value for MTU probe packets
-#define MTU_MIN 576                           // Minimum MTU (IPv4 minimum)
-#define MTU_MAX 9000                          // Maximum MTU to probe
-#define MTU_PROBE_TIMEOUT_MS 500              // Timeout for each probe
-#define MTU_PROBE_RETRIES 2                   // Number of retries per size
-#define MTU_OVERHEAD 46                       // UDP + IP + encapsulation overhead
+#define MTU_PROBE_MAGIC 0xFFFFFFFFFFFFFFFEULL // Even, like the sessions of the client
+#define MTU_MIN 576
+#define MTU_MAX 9000
+#define MTU_PROBE_TIMEOUT_MS 500
+#define MTU_PROBE_RETRIES 2
+#define MTU_OVERHEAD 46 // UDP + IP + encapsulation overhead
 #define MTU_MIN_IPV6 1280
 
-// Reordering parameters
-#define REORDER_WINDOW_SIZE 1024     // Large buffer for severe reordering
-#define REORDER_TIMEOUT_MS 2000      // 2 seconds for satellite/poor networks
-#define REORDER_CHECK_INTERVAL_MS 50 // Check every 50ms to reduce overhead
+#define REPLAY_WORDS 128     // Enough to remember the last 8128 packets
+#define NEW_SESSION_AFTER 15 // Seconds without receiving anything
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
     __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ && !defined(NATIVE_BIG_ENDIAN)
@@ -87,47 +87,23 @@
 
 extern volatile sig_atomic_t exit_signal_received;
 
-// 128-bit packet header: 64-bit random value + 64-bit counter
+// Also used as the nonce
 typedef struct __attribute__((packed)) PacketHeader_ {
-    uint64_t random_value; // Random value initialized once at startup
-    uint64_t counter;      // Counter incremented for each packet
+    uint64_t session; // Time when the session started
+    uint64_t counter;
 } PacketHeader;
 
-// UDP packet structure with header and tag
 typedef struct __attribute__((aligned(16))) UdpBuf_ {
-    PacketHeader  header;               // 128-bit header/nonce (16 bytes)
-    unsigned char data[MAX_PACKET_LEN]; // TUN frame data (will be encrypted)
-    unsigned char tag[HIAE_MACBYTES];   // Authentication tag (16 bytes)
-    size_t        pos;                  // Position for partial reads/writes
+    PacketHeader  header;
+    unsigned char data[MAX_PACKET_LEN];
+    unsigned char tag[HIAE_MACBYTES];
+    size_t        pos;
 } UdpBuf;
 
-// Buffered packet for reordering - preallocated
-typedef struct BufferedPacket_ {
-    int             occupied;             // Whether this slot is in use
-    uint64_t        counter;              // Packet counter value
-    size_t          len;                  // Data length
-    struct timespec timestamp;            // When packet was buffered
-    unsigned char   data[MAX_PACKET_LEN]; // Packet data (preallocated)
-} BufferedPacket;
-
-// Reordering state for a connection
-typedef struct ReorderState_ {
-    uint64_t expected_counter;   // Next expected packet counter
-    uint64_t highest_processed;  // Highest counter we've processed
-    uint64_t random_value;       // Expected random value from peer
-    int      random_initialized; // Whether we've seen first packet
-
-    // Sliding window parameters
-    uint64_t window_base; // Lowest acceptable counter
-
-    // Preallocated packet buffer - indexed by (counter % WINDOW_SIZE)
-    BufferedPacket buffer[REORDER_WINDOW_SIZE];
-
-    // Statistics
-    uint64_t packets_received;
-    uint64_t packets_duplicated;
-    uint64_t packets_reordered;
-    uint64_t packets_lost;
-} ReorderState;
+typedef struct ReplayWindow_ {
+    uint64_t session;
+    uint64_t max_counter;
+    uint64_t received[REPLAY_WORDS]; // One bit per packet
+} ReplayWindow;
 
 #endif

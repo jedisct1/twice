@@ -11,7 +11,8 @@ A lightweight, blazing-fast VPN implementation based on [dsvpn](https://github.c
 - UDP-based transport (no TCP overhead)
 - Optional [HiAE](https://github.com/hiae-aead/libhiae) authenticated encryption
 - Automatic MTU discovery for optimal performance
-- Packet deduplication and reordering handling
+- Lost packets don't delay the next ones, and copies are dropped
+- The client can move to another network
 - Non-blocking I/O everywhere
 - Cross-platform support (Linux, macOS, BSD variants)
 - Simple client/server architecture
@@ -32,7 +33,8 @@ By default (without a key file), twice provides **authentication but NO encrypti
 
 When configured with a key file, twice uses [HiAE](https://github.com/hiae-aead/libhiae) for full authenticated encryption:
 - **AES-based AEAD cipher** with 256-bit keys
-- **128-bit authentication tags** prevent tampering and replay attacks
+- **128-bit authentication tags** prevent tampering
+- **Replay protection**: copies of old packets are dropped
 - **Unique nonce per packet** ensures security
 - **Hardware acceleration** on modern CPUs (AES-NI, ARM Crypto Extensions)
 - Full confidentiality and authenticity of all traffic
@@ -253,11 +255,11 @@ sudo ./twice --mtu 1412 client 10.0.1.100
 
 1. **TUN Interface**: Creates a virtual network interface for routing packets
 2. **UDP Encapsulation**: Wraps TUN frames in UDP packets with 16-byte header
-3. **Packet Management**: Handles packet reordering, deduplication, and buffering
+3. **Packet Management**: Delivers packets as soon as they arrive, and drops copies
 4. **MTU Discovery**: Automatically finds optimal MTU using binary search probing
 5. **Non-blocking I/O**: Uses poll() for efficient event handling
 6. **Server**: Listens on UDP port and tracks the latest client address
-7. **Client**: Connects to server and maintains the connection
+7. **Client**: Connects to server, and connects again when the network changes
 8. **Routing**: Automatically configures system routing tables and firewall rules
 
 ## Packet Format
@@ -267,7 +269,7 @@ All UDP packets include an authentication tag for packet validation:
 ### Without Encryption Key (Authentication Only)
 ```
 +--------+--------+--------+--------+
-| Random Value (8 bytes)            |
+| Session Number (8 bytes)          |
 +--------+--------+--------+--------+
 | Counter (8 bytes)                 |
 +--------+--------+--------+--------+
@@ -281,7 +283,7 @@ All UDP packets include an authentication tag for packet validation:
 ### With Encryption Key (Full Encryption + Authentication)
 ```
 +--------+--------+--------+--------+
-| Random Value (8 bytes)            |
+| Session Number (8 bytes)          |
 +--------+--------+--------+--------+
 | Counter (8 bytes)                 |
 +--------+--------+--------+--------+
@@ -293,8 +295,13 @@ All UDP packets include an authentication tag for packet validation:
 ```
 
 The packet header (16 bytes) serves dual purposes:
-- **Packet identification**: Random value (64-bit) + Counter (64-bit)
+- **Packet identification**: Session number (64-bit) + Counter (64-bit)
 - **Nonce for HiAE**: Used for both encryption (when enabled) and authentication
+
+The session number is the time when the session started, in microseconds, times two.
+The server adds one to its own.
+
+The counter starts with a random value.
 
 **Authentication is always enforced**:
 - Without key file: HiAE_mac with all-zero key validates packets
@@ -313,10 +320,12 @@ When enabled with the `-d` flag, the client:
 
 1. **Sends probe packets** of various sizes to the server
 2. **Uses binary search** between 576 (minimum) and 9000 (maximum) bytes
-3. **Identifies probe packets** using a special magic header (0xFFFFFFFFFFFFFFFF)
-4. **Server echoes** probe packets back unchanged
+3. **Identifies probe packets** using a special session number (0xFFFFFFFFFFFFFFFE)
+4. **Server echoes** valid probe packets back unchanged
 5. **Determines optimal MTU** based on successful round-trips
 6. **Automatically configures** the TUN interface with the discovered MTU
+
+On OpenBSD, NetBSD and DragonFly BSD, this only works if the server has an IPv6 address.
 
 ### Usage
 
@@ -327,29 +336,18 @@ sudo ./twice -d client <server-ip>
 
 The discovery process typically takes 5-10 seconds and happens during initial connection. The discovery automatically accounts for the 16-byte authentication tag overhead (present in all packets).
 
-## Packet Deduplication and Reordering
+## Lost, Repeated and Reordered Packets
 
-twice implements sophisticated packet management to handle unreliable network conditions:
+Packets are delivered as soon as they arrive, in any order.
+TCP already knows what to do with missing ones, and waiting for them would only slow everything down.
 
-### Deduplication
+twice remembers which of the last 8,128 packets it received, and drops copies.
+Older packets are dropped too, and so are the ones from previous sessions.
 
-- **Duplicate Detection**: Uses 64-bit packet counters to identify and drop duplicate packets
-- **Statistics Tracking**: Monitors duplicate packet rates for diagnostics
-- **Zero Overhead**: No additional memory or CPU cost for normal operation
+If the client doesn't receive anything for 15 seconds, it starts a new session.
+This is how it comes back after another client took its place.
 
-### Reordering Handling
-
-- **Sliding Window**: Maintains a 1024-packet reordering buffer
-- **Out-of-Order Buffering**: Temporarily stores future packets until missing ones arrive
-- **Timeout Recovery**: Delivers buffered packets after 2-second timeout to prevent stalls
-- **Automatic Recovery**: Handles peer restarts by detecting random value changes
-
-### Benefits
-
-- **Resilient to packet loss**: Continues operating smoothly even with 5-10% packet loss
-- **Handles burst reordering**: Can reorder up to 1024 out-of-sequence packets
-- **No performance impact**: Preallocated buffers ensure consistent memory usage
-- **Automatic recovery**: Self-heals from network disruptions without manual intervention
+The server sends its packets to the address that the client used for its last one.
 
 ## MTU Handling and Fragmentation Prevention
 
@@ -448,7 +446,7 @@ To find the optimal MTU for your network path:
 - Optional HiAE encryption instead of Charm
 - Always includes authentication tags (HiAE_mac with zero key when no encryption)
 - No key exchange - uses pre-shared keys when encryption is enabled
-- Single client per server (latest client wins)
+- Single client per server. If two clients run at the same time, they keep taking the place of each other.
 - Default port is 41194 (avoids ISP/WiFi blocking of common VPN ports)
 
 ## Installation

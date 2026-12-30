@@ -42,6 +42,8 @@ int get_endpoint_gw_ip(const char *server_ip, int is_ipv6, const char *tun_if_na
                        size_t sizeof_gw);
 #endif
 
+int socket_dont_fragment(int fd, int enabled);
+
 int get_default_ext_if_name(char *if_name, size_t sizeof_if_name, int is_ipv6);
 
 /* Returns 1 when another tunnel on this host would take the replies meant for ours */

@@ -316,6 +316,26 @@ ssize_t tun_write(int fd, const void *data, size_t size)
 }
 #endif
 
+int socket_dont_fragment(int fd, int enabled)
+{
+    int r4 = -1, r6 = -1;
+
+    /* An IPv6 socket can also send to IPv4 addresses, so try both */
+#if defined(IP_MTU_DISCOVER)
+    const int v4 = enabled ? IP_PMTUDISC_PROBE : IP_PMTUDISC_WANT;
+    r4           = setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &v4, sizeof v4);
+#elif defined(IP_DONTFRAG)
+    r4 = setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &enabled, sizeof enabled);
+#endif
+#if defined(IPV6_MTU_DISCOVER)
+    const int v6 = enabled ? IPV6_PMTUDISC_PROBE : IPV6_PMTUDISC_WANT;
+    r6           = setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v6, sizeof v6);
+#elif defined(IPV6_DONTFRAG)
+    r6 = setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &enabled, sizeof enabled);
+#endif
+    return r4 == 0 || r6 == 0 ? 0 : -1;
+}
+
 static int read_from_shell_command(char *result, size_t sizeof_result, const char *command)
 {
     FILE *fp;
